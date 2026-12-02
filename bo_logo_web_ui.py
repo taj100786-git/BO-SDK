@@ -8,14 +8,698 @@ import socket
 import threading
 import time
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import requests
+from requests.adapters import HTTPAdapter
 
 PORT = 8888
-DEFAULT_BACKUP_DIR = r"C:\Development\BO SDK\Backup"
-SCHEDULES_FILE = r"C:\Development\BO SDK\backup_schedules.json"
-SCHEDULER_HEARTBEAT = "Starting..."
-SCHEDULER_LOCK = threading.Lock()
+BACKUP_ROOT = r"C:\Development\BO SDK\Backup"
+SCHEDULE_FILE = r"C:\Development\BO SDK\backup_schedules.json"
+SCHEDULE_LOCK = threading.Lock()
+LAST_HEARTBEAT = "Initializing..."
+
+# Reusable connection-pooled HTTP session for fast keep-alive TCP/TLS reuse
+HTTP = requests.Session()
+adapter = HTTPAdapter(pool_connections=20, pool_maxsize=20, max_retries=1)
+HTTP.mount("http://", adapter)
+HTTP.mount("https://", adapter)
+
+
+# ==============================================================================
+# SHARED SAP BO HELPER FUNCTIONS
+# ==============================================================================
+def bo_login(base_url, username, password, auth_type):
+    headers = {"Accept": "application/json", "Content-Type": "application/json"}
+    res = HTTP.post(
+        f"{base_url}/logon/long",
+        headers=headers,
+        json={"userName": username, "password": password, "auth": auth_type},
+        timeout=30
+    )
+    res.raise_for_status()
+    token = res.headers.get("X-SAP-LogonToken")
+    headers["X-SAP-LogonToken"] = token
+    return headers
+
+
+def bo_logoff(base_url, headers):
+    if headers and headers.get("X-SAP-LogonToken"):
+        try:
+            HTTP.post(f"{base_url}/logoff", headers=headers, timeout=15)
+        except Exception:
+            pass
+
+
+def cms_query(base_url, headers, query_str):
+    res = HTTP.post(
+        f"{base_url}/v1/cmsquery",
+        headers=headers,
+        json={"query": query_str},
+        timeout=45
+    )
+    res.raise_for_status()
+    return res.json().get("entries", [])
+
+
+def resolve_folder_full_path(base_url, headers, folder_id, cache):
+    if folder_id in cache:
+        return cache[folder_id]
+
+    parts = []
+    curr_id = folder_id
+    visited = set()
+
+    while curr_id and curr_id not in (0, 4) and curr_id not in visited:
+        visited.add(curr_id)
+        if curr_id in cache:
+            parts.insert(0, cache[curr_id])
+            break
+        entries = cms_query(
+            base_url, headers,
+            f"SELECT SI_ID, SI_NAME, SI_PARENTID FROM CI_INFOOBJECTS WHERE SI_ID = {curr_id}"
+        )
+        if not entries:
+            break
+        node = entries[0]
+        name = node.get("SI_NAME", f"Folder_{curr_id}")
+        if name == "Root Folder":
+            break
+        parts.insert(0, name)
+        curr_id = node.get("SI_PARENTID", 0)
+
+    full_path = " / ".join(parts) if parts else f"Folder_{folder_id}"
+    cache[folder_id] = full_path
+    return full_path
+
+
+def search_folders_with_paths(base_url, headers, search_term):
+    safe_term = search_term.replace("'", "''").strip()
+    where_clause = f"AND SI_NAME LIKE '%{safe_term}%'" if safe_term else ""
+    entries = cms_query(
+        base_url, headers,
+        f"SELECT TOP 100 SI_ID, SI_NAME, SI_PARENTID FROM CI_INFOOBJECTS "
+        f"WHERE SI_KIND = 'Folder' {where_clause} ORDER BY SI_NAME ASC"
+    )
+    cache = {}
+    results = []
+    for e in entries:
+        fid = e.get("SI_ID")
+        full_path = resolve_folder_full_path(base_url, headers, fid, cache)
+        results.append({"id": fid, "label": f"{full_path} (ID: {fid})"})
+    results.sort(key=lambda x: x["label"].lower())
+    return results
+
+
+def get_webi_reports(base_url, headers, folder_id, include_subfolders):
+    relation = f"SI_ANCESTOR = {folder_id}" if include_subfolders else f"SI_PARENTID = {folder_id}"
+    return cms_query(
+        base_url, headers,
+        f"SELECT TOP 1000 SI_ID, SI_NAME FROM CI_INFOOBJECTS "
+        f"WHERE SI_KIND = 'Webi' AND SI_INSTANCE = 0 AND {relation}"
+    )
+
+
+def sanitize_filename(name):
+    invalid = '<>:"/\\|?*'
+    cleaned = "".join("_" if c in invalid else c for c in str(name)).strip()
+    return cleaned or "Unnamed"
+
+
+# ==============================================================================
+# MODULE 1: HIGH-SPEED BULK LOGO UPDATER (BATCHED + CONCURRENT)
+# ==============================================================================
+def _process_single_doc_logo(base_url, headers, doc_id, doc_name, new_logo, dry_run):
+    matches_found = 0
+    try:
+        res = HTTP.get(f"{base_url}/raylight/v1/documents/{doc_id}/reports", headers=headers, timeout=45)
+        res.raise_for_status()
+        tabs = res.json().get("reports", {}).get("report", [])
+        if isinstance(tabs, dict):
+            tabs = [tabs]
+
+        for r in tabs:
+            rep_id = r.get("id")
+            # Fetch full element details in ONE call using ?allInfo=true (avoids N+1 per-cell GETs)
+            el_res = HTTP.get(
+                f"{base_url}/raylight/v1/documents/{doc_id}/reports/{rep_id}/elements?allInfo=true",
+                headers=headers, timeout=45
+            )
+            el_res.raise_for_status()
+            elements = el_res.json().get("elements", {}).get("element", [])
+            if isinstance(elements, dict):
+                elements = [elements]
+
+            for el in elements:
+                el_id = el.get("id")
+                el_url = f"{base_url}/raylight/v1/documents/{doc_id}/reports/{rep_id}/elements/{el_id}"
+
+                # Fallback single GET only if server ignored allInfo=true and omitted style
+                if "style" not in el:
+                    detail = HTTP.get(el_url, headers=headers, timeout=30).json().get("element", {})
+                else:
+                    detail = el
+
+                img = detail.get("style", {}).get("background", {}).get("image", {})
+                src = img.get("@src", "")
+                disp = img.get("@display", "")
+
+                if src.lower().startswith("bores://") and disp.lower() == "stretch":
+                    matches_found += 1
+                    if not dry_run:
+                        detail["style"]["background"]["image"]["@src"] = new_logo
+                        HTTP.put(el_url, headers=headers, json={"element": detail}, timeout=30).raise_for_status()
+
+        if matches_found > 0:
+            if dry_run:
+                return [doc_id, doc_name, "PREVIEW MATCH", f"Found {matches_found} logo(s) ready to replace"]
+            else:
+                HTTP.put(f"{base_url}/raylight/v1/documents/{doc_id}", headers=headers, data="", timeout=45).raise_for_status()
+                return [doc_id, doc_name, "UPDATED", f"Updated {matches_found} logo(s) to {new_logo}"]
+        else:
+            return [doc_id, doc_name, "SKIPPED", "No matching bores:// + Stretch logo found"]
+
+    except Exception as e:
+        err_msg = e.response.text if hasattr(e, "response") and e.response is not None else str(e)
+        return [doc_id, doc_name, "FAILED", f"Error: {err_msg}"]
+    finally:
+        try:
+            HTTP.put(f"{base_url}/raylight/v1/documents/{doc_id}?state=Unused", headers=headers, timeout=15)
+        except Exception:
+            pass
+
+
+def run_logo_updater(base_url, headers, folder_id, include_subfolders, new_logo, dry_run):
+    reports_list = get_webi_reports(base_url, headers, folder_id, include_subfolders)
+    if not reports_list:
+        return []
+
+    rows_by_idx = [None] * len(reports_list)
+    # Process up to 4 reports concurrently while preserving original folder order
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        future_map = {
+            pool.submit(
+                _process_single_doc_logo,
+                base_url, headers, entry.get("SI_ID"), entry.get("SI_NAME"), new_logo, dry_run
+            ): idx
+            for idx, entry in enumerate(reports_list)
+        }
+        for fut in as_completed(future_map):
+            idx = future_map[fut]
+            rows_by_idx[idx] = fut.result()
+
+    return rows_by_idx
+
+
+# ==============================================================================
+# MODULE 2: FOLDER BACKUP (.WID) & RECURRING SCHEDULER
+# ==============================================================================
+def run_folder_backup(base_url, headers, folder_id, include_subfolders, run_label="Manual"):
+    folder_info = cms_query(base_url, headers, f"SELECT SI_ID, SI_NAME FROM CI_INFOOBJECTS WHERE SI_ID = {folder_id}")
+    folder_name = sanitize_filename(folder_info[0].get("SI_NAME")) if folder_info else f"Folder_{folder_id}"
+
+    timestamp = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    target_dir = os.path.join(BACKUP_ROOT, f"{folder_name}_{folder_id}", f"{timestamp}_{run_label}")
+    os.makedirs(target_dir, exist_ok=True)
+
+    reports_list = get_webi_reports(base_url, headers, folder_id, include_subfolders)
+    rows = []
+
+    for entry in reports_list:
+        doc_id = entry.get("SI_ID")
+        doc_name = entry.get("SI_NAME")
+        safe_doc = sanitize_filename(doc_name)
+        file_path = os.path.join(target_dir, f"{safe_doc}_{doc_id}.wid")
+
+        try:
+            dl_headers = {
+                "X-SAP-LogonToken": headers["X-SAP-LogonToken"],
+                "Accept": "application/octet-stream"
+            }
+            dl_res = HTTP.get(f"{base_url}/infostore/folder/{doc_id}/file", headers=dl_headers, timeout=120)
+            if dl_res.status_code != 200:
+                dl_res = HTTP.get(f"{base_url}/raylight/v1/documents/{doc_id}", headers=dl_headers, timeout=120)
+
+            if dl_res.status_code == 200 and len(dl_res.content) > 0:
+                with open(file_path, "wb") as f:
+                    f.write(dl_res.content)
+                size_kb = round(len(dl_res.content) / 1024, 1)
+                rows.append([doc_id, doc_name, "BACKED UP", f"Saved {safe_doc}_{doc_id}.wid ({size_kb} KB)"])
+            else:
+                rows.append([doc_id, doc_name, "FAILED", f"HTTP {dl_res.status_code}: {dl_res.text[:200]}"])
+        except Exception as e:
+            rows.append([doc_id, doc_name, "FAILED", f"Exception: {str(e)}"])
+        finally:
+            try:
+                HTTP.put(f"{base_url}/raylight/v1/documents/{doc_id}?state=Unused", headers=headers, timeout=15)
+            except Exception:
+                pass
+
+    return rows, target_dir
+
+
+def load_schedules():
+    with SCHEDULE_LOCK:
+        if not os.path.exists(SCHEDULE_FILE):
+            return []
+        try:
+            with open(SCHEDULE_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return []
+
+
+def save_schedules(schedules):
+    with SCHEDULE_LOCK:
+        os.makedirs(os.path.dirname(SCHEDULE_FILE), exist_ok=True)
+        with open(SCHEDULE_FILE, "w", encoding="utf-8") as f:
+            json.dump(schedules, f, indent=2)
+
+
+def execute_schedule_item(sched):
+    base_url = f"{sched['bo_server'].rstrip('/')}/biprws"
+    headers = None
+    try:
+        headers = bo_login(base_url, sched["username"], sched["password"], sched["auth_type"])
+        rows, target_dir = run_folder_backup(
+            base_url, headers, sched["folder_id"], sched.get("include_subfolders", True),
+            run_label=sched["frequency"]
+        )
+        ok_count = sum(1 for r in rows if r[2] == "BACKED UP")
+        return f"Success ({ok_count}/{len(rows)} files) -> {target_dir}"
+    except Exception as e:
+        return f"Failed: {str(e)}"
+    finally:
+        bo_logoff(base_url, headers)
+
+
+def scheduler_worker():
+    global LAST_HEARTBEAT
+    while True:
+        try:
+            now = datetime.datetime.now()
+            LAST_HEARTBEAT = now.strftime("%H:%M:%S")
+            schedules = load_schedules()
+            updated = False
+
+            for s in schedules:
+                if not s.get("enabled", True):
+                    continue
+
+                sched_hour, sched_min = map(int, s.get("run_time", "02:00").split(":"))
+                target_dt = now.replace(hour=sched_hour, minute=sched_min, second=0, microsecond=0)
+                if now < target_dt:
+                    continue
+
+                freq = s.get("frequency", "Daily")
+                last_run_date = s.get("last_run_date", "")
+                today_str = now.strftime("%Y-%m-%d")
+
+                due = False
+                if freq == "Daily" and last_run_date != today_str:
+                    due = True
+                elif freq == "Weekly" and now.strftime("%A") == s.get("day_of_week", "Monday") and last_run_date != today_str:
+                    due = True
+                elif freq == "Monthly" and now.day == int(s.get("day_of_month", 1)) and last_run_date != today_str:
+                    due = True
+
+                if due:
+                    print(f"[SCHEDULER] Running {freq} backup for Folder ID {s['folder_id']}...")
+                    status_msg = execute_schedule_item(s)
+                    s["last_run_date"] = today_str
+                    s["last_status"] = f"{now.strftime('%Y-%m-%d %H:%M')} - {status_msg}"
+                    updated = True
+                    print(f"[SCHEDULER] Completed: {s['last_status']}")
+
+            if updated:
+                save_schedules(schedules)
+        except Exception as e:
+            print(f"[SCHEDULER ERROR] {e}")
+
+        time.sleep(15)
+
+
+# ==============================================================================
+# MODULE 3: USER / GROUP PERMISSION AUDIT
+# ==============================================================================
+def search_principals(base_url, headers, search_term):
+    safe_term = search_term.replace("'", "''").strip()
+    where_clause = f"AND SI_NAME LIKE '%{safe_term}%'" if safe_term else ""
+    entries = cms_query(
+        base_url, headers,
+        f"SELECT TOP 100 SI_ID, SI_NAME, SI_KIND FROM CI_SYSTEMOBJECTS "
+        f"WHERE SI_KIND IN ('User', 'UserGroup') {where_clause} ORDER BY SI_NAME ASC"
+    )
+    results = []
+    for e in entries:
+        pid = e.get("SI_ID")
+        pname = e.get("SI_NAME")
+        pkind = e.get("SI_KIND")
+        results.append({"id": pid, "label": f"[{pkind}] {pname} (ID: {pid})"})
+    return results
+
+
+def get_effective_principal_ids(base_url, headers, principal_id):
+    principal_map = {}
+    queue = [int(principal_id)]
+    visited = set()
+
+    while queue:
+        curr = queue.pop(0)
+        if curr in visited:
+            continue
+        visited.add(curr)
+
+        entries = cms_query(
+            base_url, headers,
+            f"SELECT SI_ID, SI_NAME, SI_KIND, SI_USERGROUPS FROM CI_SYSTEMOBJECTS WHERE SI_ID = {curr}"
+        )
+        if not entries:
+            continue
+        obj = entries[0]
+        principal_map[curr] = f"{obj.get('SI_NAME')} ({obj.get('SI_KIND')})"
+
+        groups_bag = obj.get("SI_USERGROUPS", {})
+        if isinstance(groups_bag, dict):
+            for k, v in groups_bag.items():
+                if k.isdigit() and isinstance(v, int):
+                    queue.append(v)
+
+    return principal_map
+
+
+def run_permission_audit(base_url, headers, principal_id, include_inherited):
+    principal_map = get_effective_principal_ids(base_url, headers, principal_id)
+    folders = cms_query(
+        base_url, headers,
+        "SELECT TOP 1000 SI_ID, SI_NAME, SI_PARENTID FROM CI_INFOOBJECTS WHERE SI_KIND = 'Folder' ORDER BY SI_ID ASC"
+    )
+    path_cache = {}
+    rows = []
+
+    for fld in folders:
+        fid = fld.get("SI_ID")
+        fname = fld.get("SI_NAME")
+        if fname == "Root Folder":
+            continue
+
+        try:
+            rights_res = HTTP.get(f"{base_url}/infostore/{fid}/rights", headers=headers, timeout=30)
+            if rights_res.status_code != 200:
+                continue
+            data = rights_res.json()
+            principals_list = data.get("rights", {}).get("principal", [])
+            if isinstance(principals_list, dict):
+                principals_list = [principals_list]
+
+            for p in principals_list:
+                pid = int(p.get("id", 0))
+                if pid not in principal_map:
+                    continue
+
+                roles = p.get("role", [])
+                if isinstance(roles, dict):
+                    roles = [roles]
+
+                matched_roles = []
+                for role in roles:
+                    is_inherited = str(role.get("@inherited", "false")).lower() == "true"
+                    if is_inherited and not include_inherited:
+                        continue
+                    rname = role.get("name", "Custom Access")
+                    tag = "Inherited" if is_inherited else "Explicit"
+                    matched_roles.append(f"{rname} ({tag})")
+
+                if matched_roles:
+                    full_path = resolve_folder_full_path(base_url, headers, fid, path_cache)
+                    rows.append([
+                        fid,
+                        full_path,
+                        principal_map[pid],
+                        ", ".join(matched_roles)
+                    ])
+        except Exception:
+            continue
+
+    return rows
+
+
+# ==============================================================================
+# MODULE 4: BULK SENDER EMAIL UPDATER IN RECURRING INSTANCES
+# ==============================================================================
+def run_sender_email_update(base_url, headers, folder_id, include_subfolders, old_sender_filter, new_sender_email, dry_run):
+    relation = f"SI_ANCESTOR = {folder_id}" if include_subfolders else f"SI_PARENTID = {folder_id}"
+    instances = cms_query(
+        base_url, headers,
+        f"SELECT TOP 1000 SI_ID, SI_NAME, SI_PARENTID, SI_SCHEDULEINFO FROM CI_INFOOBJECTS "
+        f"WHERE SI_INSTANCE = 1 AND SI_RECURRING = 1 AND {relation}"
+    )
+
+    filter_val = old_sender_filter.strip().lower()
+    rows = []
+
+    for inst in instances:
+        inst_id = inst.get("SI_ID")
+        inst_name = inst.get("SI_NAME")
+        parent_doc_id = inst.get("SI_PARENTID")
+
+        try:
+            sched_url = f"{base_url}/raylight/v1/documents/{parent_doc_id}/schedules/{inst_id}"
+            s_res = HTTP.get(sched_url, headers=headers, timeout=30)
+
+            if s_res.status_code == 200:
+                s_json = s_res.json()
+                schedule_obj = s_json.get("schedule", {})
+                dest = schedule_obj.get("destination", {})
+                smtp = dest.get("smtp", {})
+                current_from = smtp.get("from", "")
+
+                if not current_from:
+                    rows.append([inst_id, inst_name, "SKIPPED", "No SMTP sender address configured"])
+                    continue
+
+                curr_lower = current_from.lower()
+                is_match = False
+                if "@" in filter_val and not filter_val.startswith("@"):
+                    is_match = (curr_lower == filter_val)
+                else:
+                    domain_suffix = filter_val if filter_val.startswith("@") else f"@{filter_val}"
+                    is_match = curr_lower.endswith(domain_suffix)
+
+                if not is_match:
+                    rows.append([inst_id, inst_name, "SKIPPED", f"Sender '{current_from}' did not match filter"])
+                    continue
+
+                if dry_run:
+                    rows.append([inst_id, inst_name, "PREVIEW MATCH", f"{current_from}  -->  {new_sender_email}"])
+                else:
+                    schedule_obj["destination"]["smtp"]["from"] = new_sender_email
+                    put_res = HTTP.put(sched_url, headers=headers, json={"schedule": schedule_obj}, timeout=30)
+                    put_res.raise_for_status()
+                    rows.append([inst_id, inst_name, "UPDATED", f"Changed '{current_from}' -> '{new_sender_email}'"])
+            else:
+                rows.append([inst_id, inst_name, "FAILED", f"HTTP {s_res.status_code}: {s_res.text[:180]}"])
+        except Exception as e:
+            err_msg = e.response.text if hasattr(e, "response") and e.response is not None else str(e)
+            rows.append([inst_id, inst_name, "FAILED", f"Error: {err_msg[:200]}"])
+
+    return rows
+
+
+# ==============================================================================
+# COMPACT NEXT-GEN PORTAL UI (SAFE __TOKEN__ TEMPLATE RENDERING)
+# ==============================================================================
+PORTAL_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SAP BO Nexus // Admin Automation</title>
+<style>
+    :root {
+        --bg: #0b0f19;
+        --panel: #111827;
+        --panel-2: #161f33;
+        --border: #1f2d45;
+        --accent: #38bdf8;
+        --accent-glow: rgba(56, 189, 248, 0.18);
+        --indigo: #6366f1;
+        --text: #f1f5f9;
+        --muted: #94a3b8;
+        --ok: #10b981;
+        --warn: #f59e0b;
+        --err: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+        margin: 0; font-family: "Inter", "Segoe UI", system-ui, sans-serif;
+        background: radial-gradient(circle at top right, #131c31, var(--bg) 55%);
+        color: var(--text); font-size: 13px; min-height: 100vh;
+    }
+    .topbar {
+        position: sticky; top: 0; z-index: 50;
+        background: rgba(11, 15, 25, 0.85); backdrop-filter: blur(12px);
+        border-bottom: 1px solid var(--border);
+        padding: 10px 22px; display: flex; align-items: center; justify-content: space-between; gap: 14px;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 14px; letter-spacing: 0.4px; }
+    .brand-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 10px var(--accent); }
+    .nav-pills { display: flex; gap: 6px; background: var(--panel); padding: 4px; border-radius: 8px; border: 1px solid var(--border); }
+    .nav-pills a {
+        color: var(--muted); text-decoration: none; padding: 6px 12px; border-radius: 6px;
+        font-size: 12.5px; font-weight: 600; transition: 0.15s;
+    }
+    .nav-pills a:hover { color: var(--text); background: var(--panel-2); }
+    .nav-pills a.active { background: linear-gradient(135deg, var(--indigo), #2563eb); color: #fff; box-shadow: 0 2px 8px rgba(37,99,235,0.4); }
+    .telemetry { display: flex; gap: 10px; font-size: 11.5px; color: var(--muted); }
+    .chip { background: var(--panel); border: 1px solid var(--border); padding: 4px 10px; border-radius: 99px; }
+    .chip b { color: var(--accent); font-weight: 600; }
+
+    .wrap { max-width: 1180px; margin: 16px auto; padding: 0 18px; }
+    .card {
+        background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+        padding: 14px 18px; margin-bottom: 12px; box-shadow: 0 4px 20px rgba(0,0,0,0.25);
+    }
+    .card-hdr {
+        display: flex; justify-content: space-between; align-items: center;
+        font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.8px;
+        color: var(--accent); margin-bottom: 10px; padding-bottom: 6px; border-bottom: 1px solid var(--border);
+    }
+    .grid-4 { display: grid; grid-template-columns: 1.5fr 1fr 1fr 0.9fr; gap: 10px; }
+    .grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; }
+    .grid-2 { display: grid; grid-template-columns: 1.4fr 0.8fr; gap: 10px; }
+    .inline { display: flex; gap: 8px; align-items: flex-end; }
+    .inline > div { flex: 1; }
+    label { display: block; font-size: 11.5px; font-weight: 600; color: var(--muted); margin-bottom: 4px; }
+    input[type=text], input[type=password], input[type=number], input[type=time], select {
+        width: 100%; height: 33px; padding: 0 10px; border-radius: 6px; font-size: 12.5px;
+        background: var(--panel-2); border: 1px solid var(--border); color: var(--text);
+    }
+    input:focus, select:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-glow); }
+
+    .bar-actions {
+        display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;
+        margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border);
+    }
+    .chk-row { display: flex; gap: 18px; align-items: center; }
+    .chk-row label { margin: 0; color: var(--text); font-weight: 500; cursor: pointer; display: flex; align-items: center; gap: 6px; font-size: 12.5px; }
+    input[type=checkbox] { accent-color: var(--accent); width: 14px; height: 14px; }
+
+    .btn {
+        height: 33px; padding: 0 16px; border-radius: 6px; border: none; font-size: 12.5px; font-weight: 600;
+        cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+        background: linear-gradient(135deg, var(--indigo), #2563eb); color: #fff; transition: 0.15s;
+    }
+    .btn:hover { filter: brightness(1.12); }
+    .btn-sec { background: var(--panel-2); border: 1px solid var(--border); color: var(--text); }
+    .btn-sec:hover { border-color: var(--accent); }
+    .btn-ok { background: linear-gradient(135deg, #059669, #10b981); }
+    .btn-err { background: #dc2626; height: 26px; padding: 0 10px; font-size: 11.5px; }
+    .btn-xs { height: 26px; padding: 0 10px; font-size: 11.5px; }
+
+    .kpi-strip { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 12px; }
+    .kpi { background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; display: flex; justify-content: space-between; align-items: center; }
+    .kpi span { font-size: 11.5px; color: var(--muted); font-weight: 600; }
+    .kpi strong { font-size: 18px; font-weight: 700; }
+
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; margin-top: 8px; }
+    th, td { border-bottom: 1px solid var(--border); padding: 8px 10px; text-align: left; }
+    th { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; background: var(--panel-2); }
+    tr:hover td { background: rgba(56, 189, 248, 0.04); }
+    .pill { padding: 2px 8px; border-radius: 99px; font-size: 11px; font-weight: 700; }
+    .pill-UPDATED, .pill-BACKED, .pill-PREVIEW { background: rgba(16, 185, 129, 0.15); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.3); }
+    .pill-SKIPPED { background: rgba(148, 163, 184, 0.12); color: var(--muted); border: 1px solid rgba(148, 163, 184, 0.25); }
+    .pill-FAILED { background: rgba(239, 68, 68, 0.15); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.3); }
+
+    .alert { padding: 9px 14px; border-radius: 7px; margin-bottom: 12px; font-size: 12.5px; display: flex; align-items: center; justify-content: space-between; }
+    .alert-info { background: rgba(56, 189, 248, 0.1); border: 1px solid rgba(56, 189, 248, 0.3); color: #7dd3fc; }
+    .alert-err { background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.35); color: #fca5a5; }
+
+    #overlay {
+        display: none; position: fixed; inset: 0; background: rgba(11, 15, 25, 0.8); backdrop-filter: blur(6px);
+        z-index: 999; align-items: center; justify-content: center; flex-direction: column; gap: 12px;
+        color: var(--accent); font-size: 15px; font-weight: 600;
+    }
+    .spinner { width: 32px; height: 32px; border: 3px solid var(--border); border-top-color: var(--accent); border-radius: 50%; animation: spin 0.8s linear infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+</style>
+<script>
+    function showLoading() { document.getElementById("overlay").style.display = "flex"; }
+    function filterTable() {
+        var q = document.getElementById("tblFilter").value.toLowerCase();
+        document.querySelectorAll("#auditTable tbody tr").forEach(function(tr) {
+            tr.style.display = tr.innerText.toLowerCase().indexOf(q) > -1 ? "" : "none";
+        });
+    }
+</script>
+</head>
+<body>
+<div id="overlay"><div class="spinner"></div><div>Executing SAP BusinessObjects REST Task...</div></div>
+
+<div class="topbar">
+    <div class="brand"><div class="brand-dot"></div>SAP BO NEXUS</div>
+    <div class="nav-pills">
+        <a href="/?tab=logo" class="__NAV_LOGO__">1. Logo Updater</a>
+        <a href="/?tab=backup" class="__NAV_BACKUP__">2. Backup &amp; Scheduler</a>
+        <a href="/?tab=audit" class="__NAV_AUDIT__">3. Permission Audit</a>
+        <a href="/?tab=email" class="__NAV_EMAIL__">4. Sender Email</a>
+    </div>
+    <div class="telemetry">
+        <div class="chip">LAN: <b>__NETWORK_URL__</b></div>
+        <div class="chip">Cron: <b>__HEARTBEAT__</b></div>
+    </div>
+</div>
+
+<div class="wrap">
+    __BANNER_HTML__
+
+    <form method="POST" action="/?tab=__ACTIVE_TAB__" onsubmit="showLoading()">
+        <input type="hidden" name="active_tab" value="__ACTIVE_TAB__">
+
+        <div class="card">
+            <div class="card-hdr"><span>01 // SAP BO Connection</span><span>__PAGE_TITLE__</span></div>
+            <div class="grid-4">
+                <div>
+                    <label>BO Server URL</label>
+                    <input type="text" name="bo_server" value="__BO_SERVER__" required>
+                </div>
+                <div>
+                    <label>Username</label>
+                    <input type="text" name="username" value="__USERNAME__" required>
+                </div>
+                <div>
+                    <label>Password</label>
+                    <input type="password" name="password" value="__PASSWORD__" required>
+                </div>
+                <div>
+                    <label>Auth Type</label>
+                    <select name="auth_type">
+                        <option value="secEnterprise" __SEL_ENT__>secEnterprise</option>
+                        <option value="secLDAP" __SEL_LDAP__>secLDAP</option>
+                        <option value="secWinAD" __SEL_AD__>secWinAD</option>
+                    </select>
+                </div>
+            </div>
+        </div>
+
+        __MODULE_BODY__
+    </form>
+
+    __RESULTS_HTML__
+</div>
+</body>
+</html>"""
+
+LATEST_CSV = ""
+CACHED_FOLDERS = []
+CACHED_PRINCIPALS = []
+
+
+def render_template(template_str, mapping):
+    out = template_str
+    for k, v in mapping.items():
+        out = out.replace(k, str(v))
+    return out
 
 
 def get_local_ip():
@@ -29,927 +713,192 @@ def get_local_ip():
         return "127.0.0.1"
 
 
-def sanitize_name(name):
-    invalid = '<>:"/\\|?*'
-    cleaned = "".join("_" if c in invalid else c for c in str(name))
-    return cleaned.strip() or "Unnamed"
+def build_results_table(headers_list, rows_list, summary_label):
+    global LATEST_CSV
+    buf = io.StringIO()
+    csv.writer(buf).writerow(headers_list)
+    csv.writer(buf).writerows(rows_list)
+    LATEST_CSV = buf.getvalue()
 
+    total = len(rows_list)
+    ok_cnt = sum(1 for r in rows_list if any(k in str(r) for k in ("UPDATED", "BACKED UP", "PREVIEW MATCH", "Explicit", "Inherited")))
+    skip_cnt = sum(1 for r in rows_list if "SKIPPED" in str(r))
+    fail_cnt = sum(1 for r in rows_list if "FAILED" in str(r))
 
-# --- SAP BO REST API HELPERS ---
-def bo_login(base_url, username, password, auth_type):
-    headers = {"Accept": "application/json", "Content-Type": "application/json"}
-    res = requests.post(
-        f"{base_url}/logon/long",
-        headers=headers,
-        json={"userName": username, "password": password, "auth": auth_type},
-        timeout=30
-    )
-    res.raise_for_status()
-    headers["X-SAP-LogonToken"] = res.headers.get("X-SAP-LogonToken")
-    return headers
+    ths = "".join(f"<th>{html.escape(h)}</th>" for h in headers_list)
+    trs = ""
+    for r in rows_list:
+        tds = ""
+        for idx, cell in enumerate(r):
+            val = html.escape(str(cell))
+            if idx == 2 and any(k in val for k in ("UPDATED", "BACKED", "PREVIEW", "SKIPPED", "FAILED")):
+                cls = val.split()[0]
+                tds += f"<td><span class='pill pill-{cls}'>{val}</span></td>"
+            else:
+                tds += f"<td>{val}</td>"
+        trs += f"<tr>{tds}</tr>"
 
-
-def bo_logoff(base_url, headers):
-    try:
-        requests.post(f"{base_url}/logoff", headers=headers, timeout=15)
-    except Exception:
-        pass
-
-
-def cms_query_all(base_url, headers, query):
-    res = requests.post(
-        f"{base_url}/v1/cmsquery",
-        headers=headers,
-        json={"query": query},
-        timeout=30
-    )
-    res.raise_for_status()
-    return res.json().get("entries", [])
-
-
-def resolve_folder_path(base_url, headers, folder_id, cache):
-    parts = []
-    curr_id = str(folder_id)
-    visited = set()
-    while curr_id and curr_id != "0" and curr_id not in visited:
-        visited.add(curr_id)
-        if curr_id in cache:
-            name, parent_id = cache[curr_id]
-        else:
-            entries = cms_query_all(
-                base_url, headers,
-                f"SELECT SI_ID, SI_NAME, SI_PARENTID FROM CI_INFOOBJECTS WHERE SI_ID = {curr_id}"
-            )
-            if not entries:
-                break
-            name = entries[0].get("SI_NAME", f"Folder_{curr_id}")
-            parent_id = str(entries[0].get("SI_PARENTID", "0"))
-            cache[curr_id] = (name, parent_id)
-        if curr_id == "23":
-            parts.append("Public Folders")
-            break
-        parts.append(name)
-        curr_id = parent_id
-    return " / ".join(reversed(parts)) if parts else f"Folder ({folder_id})"
-
-
-def search_folders_with_paths(base_url, headers, keyword):
-    safe_kw = keyword.replace("'", "''")
-    query = (
-        f"SELECT TOP 100 SI_ID, SI_NAME, SI_PARENTID FROM CI_INFOOBJECTS "
-        f"WHERE SI_KIND = 'Folder' AND SI_NAME LIKE '%{safe_kw}%' ORDER BY SI_NAME ASC"
-    )
-    entries = cms_query_all(base_url, headers, query)
-    cache = {}
-    for e in entries:
-        cache[str(e.get("SI_ID"))] = (e.get("SI_NAME", ""), str(e.get("SI_PARENTID", "0")))
-    results = []
-    for e in entries:
-        fid = str(e.get("SI_ID"))
-        full_path = resolve_folder_path(base_url, headers, fid, cache)
-        results.append({"id": fid, "path": full_path})
-    results.sort(key=lambda x: x["path"].lower())
-    return results
-
-
-def get_webi_reports(base_url, headers, folder_id, include_subfolders):
-    relation = f"SI_ANCESTOR = {folder_id}" if include_subfolders else f"SI_PARENTID = {folder_id}"
-    query = (
-        f"SELECT TOP 1000 SI_ID, SI_NAME FROM CI_INFOOBJECTS "
-        f"WHERE SI_KIND = 'Webi' AND SI_INSTANCE = 0 AND {relation}"
-    )
-    return cms_query_all(base_url, headers, query)
-
-
-# --- MODULE 1: BULK LOGO UPDATER ---
-def process_single_logo_report(base_url, headers, doc_id, new_logo, dry_run):
-    matches_found = 0
-    try:
-        res = requests.get(f"{base_url}/raylight/v1/documents/{doc_id}/reports", headers=headers, timeout=30)
-        res.raise_for_status()
-        reports = res.json().get("reports", {}).get("report", [])
-        if isinstance(reports, dict):
-            reports = [reports]
-
-        for r in reports:
-            rep_id = r.get("id")
-            el_res = requests.get(
-                f"{base_url}/raylight/v1/documents/{doc_id}/reports/{rep_id}/elements",
-                headers=headers, timeout=30
-            )
-            el_res.raise_for_status()
-            elements = el_res.json().get("elements", {}).get("element", [])
-            if isinstance(elements, dict):
-                elements = [elements]
-
-            for el in elements:
-                el_id = el.get("id")
-                el_url = f"{base_url}/raylight/v1/documents/{doc_id}/reports/{rep_id}/elements/{el_id}"
-                detail = requests.get(el_url, headers=headers, timeout=30).json().get("element", {})
-                img = detail.get("style", {}).get("background", {}).get("image", {})
-                current_src = img.get("@src", "")
-                display_mode = img.get("@display", "")
-
-                if current_src.lower().startswith("bores://") and display_mode.lower() == "stretch":
-                    matches_found += 1
-                    if not dry_run:
-                        detail["style"]["background"]["image"]["@src"] = new_logo
-                        requests.put(el_url, headers=headers, json={"element": detail}, timeout=30).raise_for_status()
-
-        if matches_found > 0:
-            if dry_run:
-                return "PREVIEW", f"Found {matches_found} logo(s) matching bores:// + Stretch"
-            requests.put(f"{base_url}/raylight/v1/documents/{doc_id}", headers=headers, data="", timeout=30).raise_for_status()
-            return "SUCCESS", f"Updated {matches_found} logo(s) to {new_logo}"
-        return "SKIPPED", "No matching bores:// + Stretch logo found"
-
-    except requests.exceptions.HTTPError as e:
-        code = e.response.status_code if e.response is not None else "ERR"
-        body = e.response.text[:180] if e.response is not None else str(e)
-        return "FAILED", f"HTTP {code}: {body}"
-    except Exception as e:
-        return "FAILED", str(e)
-    finally:
-        try:
-            requests.put(f"{base_url}/raylight/v1/documents/{doc_id}?state=Unused", headers=headers, timeout=15)
-        except Exception:
-            pass
-
-
-# --- MODULE 2: FOLDER BACKUP (.WID) & SCHEDULER ---
-def run_folder_backup(bo_server, username, password, auth_type, folder_id, include_subfolders, backup_root, trigger_label="Manual"):
-    base_url = f"{bo_server.rstrip('/')}/biprws"
-    headers = bo_login(base_url, username, password, auth_type)
-    rows = []
-    saved_dir = ""
-    try:
-        folder_entries = cms_query_all(
-            base_url, headers,
-            f"SELECT SI_ID, SI_NAME FROM CI_INFOOBJECTS WHERE SI_ID = {folder_id}"
-        )
-        folder_name = sanitize_name(folder_entries[0].get("SI_NAME", "Folder")) if folder_entries else "Folder"
-        timestamp = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-        saved_dir = os.path.join(backup_root, f"{folder_name}_{folder_id}", f"{timestamp}_{trigger_label}")
-        os.makedirs(saved_dir, exist_ok=True)
-
-        reports = get_webi_reports(base_url, headers, folder_id, include_subfolders)
-        for rep in reports:
-            doc_id = rep.get("SI_ID")
-            doc_name = rep.get("SI_NAME", f"Report_{doc_id}")
-            safe_file = f"{sanitize_name(doc_name)}_{doc_id}.wid"
-            target_path = os.path.join(saved_dir, safe_file)
-
-            dl_headers = {
-                "X-SAP-LogonToken": headers["X-SAP-LogonToken"],
-                "Accept": "application/octet-stream"
-            }
-            try:
-                r = requests.get(f"{base_url}/infostore/folder/{doc_id}/file", headers=dl_headers, timeout=60)
-                if r.status_code != 200:
-                    r = requests.get(f"{base_url}/raylight/v1/documents/{doc_id}", headers=dl_headers, timeout=60)
-                r.raise_for_status()
-                with open(target_path, "wb") as f:
-                    f.write(r.content)
-                size_kb = round(len(r.content) / 1024, 1)
-                rows.append((doc_id, doc_name, "SUCCESS", f"Saved {safe_file} ({size_kb} KB)"))
-            except requests.exceptions.HTTPError as e:
-                code = e.response.status_code if e.response is not None else "ERR"
-                body = e.response.text[:160] if e.response is not None else str(e)
-                rows.append((doc_id, doc_name, "FAILED", f"HTTP {code}: {body}"))
-            except Exception as e:
-                rows.append((doc_id, doc_name, "FAILED", str(e)))
-            finally:
-                try:
-                    requests.put(f"{base_url}/raylight/v1/documents/{doc_id}?state=Unused", headers=headers, timeout=15)
-                except Exception:
-                    pass
-    finally:
-        bo_logoff(base_url, headers)
-    return saved_dir, rows
-
-
-def load_schedules():
-    if not os.path.exists(SCHEDULES_FILE):
-        return []
-    try:
-        with open(SCHEDULES_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return []
-
-
-def save_schedules(items):
-    os.makedirs(os.path.dirname(SCHEDULES_FILE), exist_ok=True)
-    with open(SCHEDULES_FILE, "w", encoding="utf-8") as f:
-        json.dump(items, f, indent=2)
-
-
-def execute_schedule_item(sched):
-    try:
-        saved_dir, rows = run_folder_backup(
-            sched["bo_server"], sched["username"], sched["password"], sched["auth_type"],
-            sched["folder_id"], sched.get("include_subfolders", True),
-            sched.get("backup_root", DEFAULT_BACKUP_DIR),
-            trigger_label=sched.get("frequency", "Scheduled")
-        )
-        ok = sum(1 for r in rows if r[2] == "SUCCESS")
-        sched["last_status"] = f"OK ({ok}/{len(rows)} files)"
-    except Exception as e:
-        sched["last_status"] = f"ERROR: {str(e)[:80]}"
-    sched["last_run"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-
-def scheduler_worker():
-    global SCHEDULER_HEARTBEAT
-    while True:
-        now = datetime.datetime.now()
-        SCHEDULER_HEARTBEAT = now.strftime("%Y-%m-%d %H:%M:%S")
-        with SCHEDULER_LOCK:
-            schedules = load_schedules()
-            changed = False
-            for s in schedules:
-                if not s.get("enabled", True):
-                    continue
-                freq = s.get("frequency", "Daily")
-                hh, mm = map(int, s.get("run_time", "02:00").split(":"))
-                target_today = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
-                last_run_str = s.get("last_run", "")
-                last_run_dt = None
-                if last_run_str:
-                    try:
-                        last_run_dt = datetime.datetime.strptime(last_run_str, "%Y-%m-%d %H:%M:%S")
-                    except Exception:
-                        pass
-
-                due = False
-                if now >= target_today:
-                    if freq == "Daily":
-                        if not last_run_dt or last_run_dt.date() < now.date():
-                            due = True
-                    elif freq == "Weekly":
-                        target_dow = int(s.get("day_of_week", 0))
-                        if now.weekday() == target_dow and (not last_run_dt or last_run_dt.date() < now.date()):
-                            due = True
-                    elif freq == "Monthly":
-                        target_dom = int(s.get("day_of_month", 1))
-                        if now.day == target_dom and (not last_run_dt or last_run_dt.date() < now.date()):
-                            due = True
-
-                if due:
-                    print(f"[SCHEDULER] Running {freq} backup for Folder {s.get('folder_id')}...")
-                    execute_schedule_item(s)
-                    changed = True
-            if changed:
-                save_schedules(schedules)
-        time.sleep(15)
-
-
-# --- MODULE 3: USER / GROUP PERMISSION AUDITING ---
-def search_principals(base_url, headers, keyword):
-    safe_kw = keyword.replace("'", "''")
-    query = (
-        f"SELECT TOP 100 SI_ID, SI_NAME, SI_KIND, SI_USERFULLNAME FROM CI_SYSTEMOBJECTS "
-        f"WHERE SI_KIND IN ('User', 'UserGroup') AND SI_NAME LIKE '%{safe_kw}%' ORDER BY SI_NAME ASC"
-    )
-    entries = cms_query_all(base_url, headers, query)
-    results = []
-    for e in entries:
-        kind = e.get("SI_KIND", "User")
-        full = e.get("SI_USERFULLNAME", "")
-        label = f"[{kind}] {e.get('SI_NAME')} (ID: {e.get('SI_ID')})"
-        if full:
-            label += f" - {full}"
-        results.append({"id": str(e.get("SI_ID")), "name": e.get("SI_NAME"), "kind": kind, "label": label})
-    return results
-
-
-def get_effective_principals(base_url, headers, principal_id):
-    """Returns dict of {principal_id: principal_name} including parent UserGroups recursively."""
-    principals = {}
-    queue = [str(principal_id)]
-    visited = set()
-
-    while queue:
-        curr = queue.pop(0)
-        if curr in visited:
-            continue
-        visited.add(curr)
-        entries = cms_query_all(
-            base_url, headers,
-            f"SELECT SI_ID, SI_NAME, SI_KIND, SI_USERGROUPS, SI_GROUP_MEMBERS FROM CI_SYSTEMOBJECTS WHERE SI_ID = {curr}"
-        )
-        if not entries:
-            continue
-        item = entries[0]
-        kind = item.get("SI_KIND", "")
-        principals[curr] = f"{item.get('SI_NAME', curr)} ({kind})"
-
-        ug = item.get("SI_USERGROUPS", {})
-        if isinstance(ug, dict):
-            for k, v in ug.items():
-                if k.isdigit():
-                    gid = str(v)
-                    if gid not in visited:
-                        queue.append(gid)
-    return principals
-
-
-def extract_rights_from_object(obj_json, effective_principals, include_inherited):
-    matches = []
-
-    def walk(node):
-        if isinstance(node, dict):
-            pid = str(node.get("id", node.get("principalId", node.get("SI_ID", ""))))
-            if pid in effective_principals:
-                role = (
-                    node.get("role", {})
-                    if isinstance(node.get("role"), str)
-                    else node.get("role", {}).get("name", "")
-                )
-                if not role:
-                    levels = node.get("levels", node.get("accessLevels", []))
-                    if isinstance(levels, list) and levels:
-                        role = ", ".join(
-                            x.get("name", str(x)) if isinstance(x, dict) else str(x) for x in levels
-                        )
-                if not role:
-                    role = node.get("right", node.get("access", "Assigned Access"))
-                inherited = bool(node.get("inherited", node.get("isInherited", False)))
-                if include_inherited or not inherited:
-                    matches.append((effective_principals[pid], role, "Inherited" if inherited else "Explicit"))
-            for v in node.values():
-                walk(v)
-        elif isinstance(node, list):
-            for item in node:
-                walk(item)
-
-    walk(obj_json)
-    # Deduplicate preserving order
-    seen = set()
-    unique = []
-    for m in matches:
-        if m not in seen:
-            seen.add(m)
-            unique.append(m)
-    return unique
-
-
-def run_principal_folder_audit(base_url, headers, principal_id, root_folder_id, include_inherited):
-    effective_principals = get_effective_principals(base_url, headers, principal_id)
-    if root_folder_id and str(root_folder_id).isdigit() and str(root_folder_id) != "0":
-        folder_query = (
-            f"SELECT TOP 1000 SI_ID, SI_NAME, SI_PARENTID FROM CI_INFOOBJECTS "
-            f"WHERE SI_KIND = 'Folder' AND (SI_ID = {root_folder_id} OR SI_ANCESTOR = {root_folder_id})"
-        )
-    else:
-        folder_query = "SELECT TOP 1000 SI_ID, SI_NAME, SI_PARENTID FROM CI_INFOOBJECTS WHERE SI_KIND = 'Folder'"
-
-    folders = cms_query_all(base_url, headers, folder_query)
-    path_cache = {str(f.get("SI_ID")): (f.get("SI_NAME", ""), str(f.get("SI_PARENTID", "0"))) for f in folders}
-    audit_rows = []
-
-    for f in folders:
-        fid = str(f.get("SI_ID"))
-        full_path = resolve_folder_path(base_url, headers, fid, path_cache)
-        rights_found = []
-
-        for endpoint in (f"{base_url}/infostore/{fid}/rights", f"{base_url}/infostore/{fid}"):
-            try:
-                r = requests.get(endpoint, headers=headers, timeout=20)
-                if r.status_code == 200:
-                    rights_found = extract_rights_from_object(r.json(), effective_principals, include_inherited)
-                    if rights_found:
-                        break
-            except Exception:
-                pass
-
-        for granted_via, access_level, scope in rights_found:
-            audit_rows.append((fid, full_path, granted_via, access_level, scope))
-
-    audit_rows.sort(key=lambda x: x[1].lower())
-    return effective_principals, len(folders), audit_rows
-
-
-# --- HTML PORTAL UI ---
-LATEST_CSV = ""
-LATEST_CSV_NAME = "bo_admin_audit.csv"
-
-
-def render_page(state):
-    tab = state.get("tab", "logo")
-    bo_server = html.escape(state.get("bo_server", "https://reportsdev.tripstax.com"))
-    username = html.escape(state.get("username", "Administrator"))
-    password = html.escape(state.get("password", ""))
-    auth_type = state.get("auth_type", "secEnterprise")
-
-    folder_kw = html.escape(state.get("folder_kw", ""))
-    folders = state.get("folders", [])
-    sel_folder = str(state.get("folder_id", ""))
-    include_sub = "checked" if state.get("include_subfolders", True) else ""
-
-    new_logo = html.escape(state.get("new_logo", "boimg://new_logo.png"))
-    dry_run = "checked" if state.get("dry_run", True) else ""
-    backup_root = html.escape(state.get("backup_root", DEFAULT_BACKUP_DIR))
-
-    principal_kw = html.escape(state.get("principal_kw", ""))
-    principals = state.get("principals", [])
-    sel_principal = str(state.get("principal_id", ""))
-    audit_root_id = html.escape(str(state.get("audit_root_id", "")))
-    include_inherited = "checked" if state.get("include_inherited", True) else ""
-
-    alert_html = state.get("alert_html", "")
-    results_html = state.get("results_html", "")
-
-    folder_opts = '<option value="">-- Search folders above or enter ID below --</option>'
-    for f in folders:
-        sel = "selected" if str(f["id"]) == sel_folder else ""
-        folder_opts += f'<option value="{html.escape(str(f["id"]))}" {sel}>{html.escape(f["path"])} (ID: {html.escape(str(f["id"]))})</option>'
-
-    principal_opts = '<option value="">-- Search User or User Group above --</option>'
-    for p in principals:
-        sel = "selected" if str(p["id"]) == sel_principal else ""
-        principal_opts += f'<option value="{html.escape(str(p["id"]))}" {sel}>{html.escape(p["label"])}</option>'
-
-    # Build schedules table for Tab 2
-    schedules = load_schedules()
-    sched_rows = ""
-    days_map = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
-    for s in schedules:
-        sid = html.escape(s["id"])
-        freq = s.get("frequency", "Daily")
-        timing = f"{freq} at {s.get('run_time', '02:00')}"
-        if freq == "Weekly":
-            timing += f" ({days_map[int(s.get('day_of_week', 0))]})"
-        elif freq == "Monthly":
-            timing += f" (Day {s.get('day_of_month', 1)})"
-        status_badge = '<span class="pill pill-success">Active</span>' if s.get("enabled", True) else '<span class="pill pill-skip">Paused</span>'
-        sched_rows += f"""
-        <tr>
-            <td><strong>{html.escape(s.get('folder_label', str(s.get('folder_id'))))}</strong></td>
-            <td>{html.escape(timing)}</td>
-            <td>{status_badge}</td>
-            <td>{html.escape(s.get('last_run', 'Never'))}<br><small>{html.escape(s.get('last_status', ''))}</small></td>
-            <td style="white-space:nowrap;">
-                <button type="submit" name="action" value="run_sched_{sid}" class="btn-sm btn-primary">Run Now</button>
-                <button type="submit" name="action" value="toggle_sched_{sid}" class="btn-sm btn-secondary">{'Pause' if s.get('enabled', True) else 'Resume'}</button>
-                <button type="submit" name="action" value="del_sched_{sid}" class="btn-sm btn-danger">Delete</button>
-            </td>
-        </tr>"""
-    if not sched_rows:
-        sched_rows = '<tr><td colspan="5" style="text-align:center;color:#64748b;">No recurring backup schedules configured yet.</td></tr>'
-
-    # Module-specific content
-    if tab == "logo":
-        module_title = "Module 1: Bulk Logo Updater"
-        module_desc = "Replace embedded Webi logos matching <code>bores://%</code> + <code>Stretch</code> across an entire folder."
-        module_body = f"""
-        <div class="card">
-            <h3>Step 2: Select Target Folder</h3>
-            <div class="grid-2">
-                <div>
-                    <label>Search Folder by Name</label>
-                    <div class="inline-row">
-                        <input type="text" name="folder_kw" value="{folder_kw}" placeholder="e.g. Finance or Original Reports">
-                        <button type="submit" name="action" value="search_folders" class="btn-secondary">Search</button>
-                    </div>
-                </div>
-                <div>
-                    <label>Or Enter Folder SI_ID Directly</label>
-                    <input type="text" name="folder_id_manual" value="{html.escape(sel_folder)}" placeholder="e.g. 56056">
-                </div>
-            </div>
-            <div style="margin-top:12px;">
-                <label>Matched Repository Folders (Full Path)</label>
-                <select name="folder_id_select">{folder_opts}</select>
-            </div>
-            <div class="check-row">
-                <label><input type="checkbox" name="include_subfolders" {include_sub}> Include Subfolders</label>
-            </div>
+    return f"""
+    <div class="card">
+        <div class="card-hdr"><span>Execution Telemetry &amp; Audit Log</span><span>{html.escape(summary_label)}</span></div>
+        <div class="kpi-strip">
+            <div class="kpi"><span>TOTAL SCANNED</span><strong>{total}</strong></div>
+            <div class="kpi"><span>MATCHED / OK</span><strong style="color:var(--ok);">{ok_cnt}</strong></div>
+            <div class="kpi"><span>SKIPPED</span><strong style="color:var(--muted);">{skip_cnt}</strong></div>
+            <div class="kpi"><span>FAILED</span><strong style="color:var(--err);">{fail_cnt}</strong></div>
         </div>
-
-        <div class="card">
-            <h3>Step 3: Logo Replacement Settings</h3>
-            <div class="grid-2">
-                <div>
-                    <label>New Server Image Reference (<code>boimg://</code>)</label>
-                    <input type="text" name="new_logo" value="{new_logo}">
-                </div>
-                <div style="display:flex;align-items:flex-end;">
-                    <label class="safe-box"><input type="checkbox" name="dry_run" {dry_run}> Dry Run Mode (Preview Only — No Changes Saved)</label>
-                </div>
-            </div>
-            <div style="margin-top:18px;">
-                <button type="submit" name="action" value="run_logo" class="btn-primary">Run Logo Scan / Update</button>
-            </div>
+        <div class="inline" style="margin-bottom:8px;">
+            <div><input type="text" id="tblFilter" onkeyup="filterTable()" placeholder="Quick filter table rows..."></div>
+            <div style="flex:0;"><a class="btn btn-ok" href="/download.csv">Export CSV</a></div>
         </div>
-        """
-    elif tab == "backup":
-        module_title = "Module 2: Folder Backup & Recurring Scheduler (.wid)"
-        module_desc = "Export raw Web Intelligence <code>.wid</code> files via REST API and schedule Daily, Weekly, or Monthly backups."
-        module_body = f"""
-        <div class="card">
-            <h3>Step 2: Select Folder & Backup Destination</h3>
-            <div class="grid-2">
-                <div>
-                    <label>Search Folder by Name</label>
-                    <div class="inline-row">
-                        <input type="text" name="folder_kw" value="{folder_kw}" placeholder="e.g. Monthly Reports">
-                        <button type="submit" name="action" value="search_folders" class="btn-secondary">Search</button>
-                    </div>
-                </div>
-                <div>
-                    <label>Or Enter Folder SI_ID Directly</label>
-                    <input type="text" name="folder_id_manual" value="{html.escape(sel_folder)}" placeholder="e.g. 56056">
-                </div>
-            </div>
-            <div style="margin-top:12px;">
-                <label>Matched Repository Folders (Full Path)</label>
-                <select name="folder_id_select">{folder_opts}</select>
-            </div>
-            <div class="grid-2" style="margin-top:12px;">
-                <div>
-                    <label>Local Backup Directory</label>
-                    <input type="text" name="backup_root" value="{backup_root}">
-                </div>
-                <div style="display:flex;align-items:flex-end;">
-                    <label><input type="checkbox" name="include_subfolders" {include_sub}> Include Subfolders</label>
-                </div>
-            </div>
-            <div style="margin-top:18px;">
-                <button type="submit" name="action" value="run_backup_now" class="btn-primary">Run Backup Now (.wid)</button>
-            </div>
-        </div>
-
-        <div class="card">
-            <h3>Step 3: Configure Recurring Backup Schedule</h3>
-            <div class="grid-4">
-                <div>
-                    <label>Frequency</label>
-                    <select name="frequency">
-                        <option value="Daily">Daily</option>
-                        <option value="Weekly">Weekly</option>
-                        <option value="Monthly">Monthly</option>
-                    </select>
-                </div>
-                <div>
-                    <label>Run Time (24h)</label>
-                    <input type="time" name="run_time" value="02:00">
-                </div>
-                <div>
-                    <label>Day of Week (Weekly)</label>
-                    <select name="day_of_week">
-                        <option value="0">Monday</option>
-                        <option value="1">Tuesday</option>
-                        <option value="2">Wednesday</option>
-                        <option value="3">Thursday</option>
-                        <option value="4">Friday</option>
-                        <option value="5">Saturday</option>
-                        <option value="6">Sunday</option>
-                    </select>
-                </div>
-                <div>
-                    <label>Day of Month (Monthly)</label>
-                    <input type="number" name="day_of_month" min="1" max="28" value="1">
-                </div>
-            </div>
-            <div style="margin-top:14px;">
-                <button type="submit" name="action" value="add_schedule" class="btn-success">Save Recurring Schedule</button>
-            </div>
-
-            <h4 style="margin-top:22px;margin-bottom:8px;">Saved Backup Schedules</h4>
-            <table>
-                <thead><tr><th>Target Folder</th><th>Schedule</th><th>Status</th><th>Last Run</th><th>Actions</th></tr></thead>
-                <tbody>{sched_rows}</tbody>
-            </table>
-        </div>
-        """
-    else:
-        module_title = "Module 3: User / Group Permission Audit"
-        module_desc = "Audit all repository folders accessible by a specific User or User Group (including nested group memberships)."
-        module_body = f"""
-        <div class="card">
-            <h3>Step 2: Search & Select User or User Group</h3>
-            <div class="grid-2">
-                <div>
-                    <label>Search User or User Group Name</label>
-                    <div class="inline-row">
-                        <input type="text" name="principal_kw" value="{principal_kw}" placeholder="e.g. Finance_Analysts or jsmith">
-                        <button type="submit" name="action" value="search_principals" class="btn-secondary">Search User / Group</button>
-                    </div>
-                </div>
-                <div>
-                    <label>Or Enter User / Group SI_ID Directly</label>
-                    <input type="text" name="principal_id_manual" value="{html.escape(sel_principal)}" placeholder="e.g. 1234">
-                </div>
-            </div>
-            <div style="margin-top:12px;">
-                <label>Matched Users & User Groups</label>
-                <select name="principal_id_select">{principal_opts}</select>
-            </div>
-            <div class="grid-2" style="margin-top:12px;">
-                <div>
-                    <label>Optional: Limit Scan to Root Folder SI_ID (Blank = All Folders)</label>
-                    <input type="text" name="audit_root_id" value="{audit_root_id}" placeholder="e.g. 23 for Public Folders">
-                </div>
-                <div style="display:flex;align-items:flex-end;">
-                    <label><input type="checkbox" name="include_inherited" {include_inherited}> Include Inherited Folder Permissions</label>
-                </div>
-            </div>
-            <div style="margin-top:18px;">
-                <button type="submit" name="action" value="run_audit" class="btn-primary">Run Permission Audit</button>
-            </div>
-        </div>
-        """
-
-    now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    network_url = f"http://{get_local_ip()}:{PORT}"
-
-    return f"""<!DOCTYPE html>
-<html>
-<head>
-    <meta charset="UTF-8">
-    <title>SAP BO Admin Automation Portal</title>
-    <style>
-        * {{ box-sizing: border-box; }}
-        body {{ margin: 0; font-family: 'Segoe UI', Arial, sans-serif; background: #f1f5f9; color: #1e293b; display: flex; min-height: 100vh; }}
-        .sidebar {{ width: 270px; background: #0f172a; color: #f8fafc; padding: 24px 18px; display: flex; flex-direction: column; justify-content: space-between; }}
-        .brand {{ font-size: 18px; font-weight: 700; color: #38bdf8; margin-bottom: 6px; }}
-        .subbrand {{ font-size: 12px; color: #94a3b8; margin-bottom: 24px; }}
-        .nav-link {{ display: block; padding: 12px 14px; margin-bottom: 8px; border-radius: 6px; color: #cbd5e1; text-decoration: none; font-weight: 600; font-size: 14px; }}
-        .nav-link:hover {{ background: #1e293b; color: #fff; }}
-        .nav-active {{ background: #0284c7; color: #fff; }}
-        .sys-box {{ background: #1e293b; padding: 12px; border-radius: 6px; font-size: 12px; color: #94a3b8; line-height: 1.6; }}
-        .main {{ flex: 1; padding: 28px 36px; max-width: 1180px; }}
-        .header {{ margin-bottom: 20px; }}
-        .header h1 {{ margin: 0 0 6px 0; font-size: 24px; color: #0f172a; }}
-        .header p {{ margin: 0; color: #475569; font-size: 14px; }}
-        .card {{ background: #fff; border-radius: 8px; padding: 20px 24px; margin-bottom: 20px; box-shadow: 0 1px 4px rgba(0,0,0,0.06); border: 1px solid #e2e8f0; }}
-        .card h3 {{ margin: 0 0 14px 0; font-size: 16px; color: #0284c7; border-bottom: 1px solid #f1f5f9; padding-bottom: 8px; }}
-        .grid-2 {{ display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }}
-        .grid-4 {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; }}
-        .inline-row {{ display: flex; gap: 8px; }}
-        label {{ display: block; font-size: 13px; font-weight: 600; margin-bottom: 5px; color: #334155; }}
-        input[type=text], input[type=password], input[type=number], input[type=time], select {{ width: 100%; padding: 9px 11px; border: 1px solid #cbd5e1; border-radius: 5px; font-size: 14px; }}
-        .check-row {{ margin-top: 12px; }}
-        .safe-box {{ background: #f0f9ff; border: 1px solid #bae6fd; padding: 9px 12px; border-radius: 5px; width: 100%; }}
-        button, .btn-csv {{ border: none; border-radius: 5px; padding: 10px 18px; font-size: 14px; font-weight: 600; cursor: pointer; text-decoration: none; display: inline-block; }}
-        .btn-primary {{ background: #0284c7; color: #fff; }}
-        .btn-primary:hover {{ background: #0369a1; }}
-        .btn-secondary {{ background: #475569; color: #fff; white-space: nowrap; }}
-        .btn-secondary:hover {{ background: #334155; }}
-        .btn-success {{ background: #16a34a; color: #fff; }}
-        .btn-danger {{ background: #dc2626; color: #fff; }}
-        .btn-sm {{ padding: 6px 10px; font-size: 12px; }}
-        .alert {{ padding: 14px 16px; border-radius: 6px; margin-bottom: 18px; font-size: 14px; }}
-        .alert-info {{ background: #e0f2fe; border-left: 4px solid #0284c7; color: #0c4a6e; }}
-        .alert-err {{ background: #fee2e2; border-left: 4px solid #dc2626; color: #7f1d1d; }}
-        .metrics {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin-bottom: 16px; }}
-        .metric {{ background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; padding: 12px 16px; }}
-        .metric .num {{ font-size: 22px; font-weight: 700; color: #0f172a; }}
-        .metric .lbl {{ font-size: 12px; color: #64748b; text-transform: uppercase; }}
-        table {{ width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 13px; }}
-        th, td {{ border: 1px solid #e2e8f0; padding: 10px 12px; text-align: left; }}
-        th {{ background: #f8fafc; color: #334155; }}
-        .pill {{ padding: 3px 8px; border-radius: 12px; font-size: 11px; font-weight: 700; }}
-        .pill-success {{ background: #dcfce7; color: #166534; }}
-        .pill-skip {{ background: #f1f5f9; color: #475569; }}
-        .pill-fail {{ background: #fee2e2; color: #991b1b; }}
-        #overlay {{ display:none; position:fixed; inset:0; background:rgba(15,23,42,0.55); color:#fff; font-size:18px; font-weight:600; align-items:center; justify-content:center; z-index:999; }}
-    </style>
-    <script>
-        function showLoading() {{ document.getElementById('overlay').style.display = 'flex'; }}
-        function filterTable() {{
-            var q = document.getElementById('tblFilter').value.toLowerCase();
-            var rows = document.querySelectorAll('#resTable tbody tr');
-            rows.forEach(function(r) {{
-                r.style.display = r.innerText.toLowerCase().includes(q) ? '' : 'none';
-            }});
-        }}
-    </script>
-</head>
-<body>
-<div id="overlay">Processing SAP BusinessObjects Request... Please wait.</div>
-<div class="sidebar">
-    <div>
-        <div class="brand">SAP BO Admin Portal</div>
-        <div class="subbrand">RESTful SDK Automation Suite</div>
-        <a class="nav-link {'nav-active' if tab == 'logo' else ''}" href="/?tab=logo">1. Bulk Logo Updater</a>
-        <a class="nav-link {'nav-active' if tab == 'backup' else ''}" href="/?tab=backup">2. Folder Backup &amp; Scheduler</a>
-        <a class="nav-link {'nav-active' if tab == 'audit' else ''}" href="/?tab=audit">3. User / Group Permission Audit</a>
+        <table id="auditTable">
+            <thead><tr>{ths}</tr></thead>
+            <tbody>{trs}</tbody>
+        </table>
     </div>
-    <div class="sys-box">
-        <div><strong>Server Clock:</strong> {now_str}</div>
-        <div><strong>Scheduler Heartbeat:</strong> {html.escape(SCHEDULER_HEARTBEAT)}</div>
-        <div><strong>Team Network URL:</strong><br>{html.escape(network_url)}</div>
-    </div>
-</div>
+    """
 
-<div class="main">
-    <div class="header">
-        <h1>{module_title}</h1>
-        <p>{module_desc}</p>
-    </div>
 
-    {alert_html}
+def render_folder_selector(folder_search, selected_folder_id, manual_folder_id, include_subfolders):
+    options_html = '<option value="">-- Search folder name &amp; pick full path --</option>'
+    for f in CACHED_FOLDERS:
+        sel = "selected" if str(f["id"]) == str(selected_folder_id) else ""
+        options_html += f'<option value="{f["id"]}" {sel}>{html.escape(f["label"])}</option>'
 
-    <form method="POST" action="/?tab={tab}" onsubmit="showLoading()">
-        <input type="hidden" name="tab" value="{tab}">
-        <div class="card">
-            <h3>Step 1: SAP BusinessObjects Connection</h3>
-            <div class="grid-4">
+    return f"""
+    <div class="card">
+        <div class="card-hdr"><span>02 // Target Repository Folder</span><span>Full Hierarchy Resolver</span></div>
+        <div class="grid-2">
+            <div class="inline">
                 <div>
-                    <label>BO Server URL</label>
-                    <input type="text" name="bo_server" value="{bo_server}" required>
+                    <label>Search Folder Name</label>
+                    <input type="text" name="folder_search" value="{html.escape(folder_search)}" placeholder="e.g. Original Reports or Finance">
                 </div>
-                <div>
-                    <label>Authentication</label>
-                    <select name="auth_type">
-                        <option value="secEnterprise" {'selected' if auth_type == 'secEnterprise' else ''}>secEnterprise</option>
-                        <option value="secLDAP" {'selected' if auth_type == 'secLDAP' else ''}>secLDAP</option>
-                        <option value="secWinAD" {'selected' if auth_type == 'secWinAD' else ''}>secWinAD</option>
-                    </select>
-                </div>
-                <div>
-                    <label>Username</label>
-                    <input type="text" name="username" value="{username}" required>
-                </div>
-                <div>
-                    <label>Password</label>
-                    <input type="password" name="password" value="{password}" required>
+                <div style="flex:0;">
+                    <button type="submit" name="action" value="search_folders" class="btn btn-sec">Search</button>
                 </div>
             </div>
+            <div>
+                <label>Direct Folder SI_ID Override</label>
+                <input type="number" name="manual_folder_id" value="{html.escape(str(manual_folder_id))}" placeholder="e.g. 56056">
+            </div>
         </div>
+        <div style="margin-top:10px;">
+            <label>Matched Folder Full Path</label>
+            <select name="selected_folder_id">{options_html}</select>
+        </div>
+        <div class="bar-actions">
+            <div class="chk-row">
+                <label><input type="checkbox" name="include_subfolders" {"checked" if include_subfolders else ""}> Include Subfolders Recursively</label>
+            </div>
+        </div>
+    </div>
+    """
 
-        {module_body}
-    </form>
 
-    {results_html}
-</div>
-</body>
-</html>"""
-
-
-class BOPortalHandler(BaseHTTPRequestHandler):
+class PortalHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/download.csv":
             self.send_response(200)
             self.send_header("Content-Type", "text/csv; charset=utf-8")
-            self.send_header("Content-Disposition", f'attachment; filename="{LATEST_CSV_NAME}"')
+            self.send_header("Content-Disposition", 'attachment; filename="sap_bo_audit_log.csv"')
             self.end_headers()
             self.wfile.write(LATEST_CSV.encode("utf-8"))
             return
 
         qs = urllib.parse.parse_qs(parsed.query)
         tab = qs.get("tab", ["logo"])[0]
-        if tab not in ("logo", "backup", "audit"):
-            tab = "logo"
-
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.end_headers()
-        self.wfile.write(render_page({"tab": tab}).encode("utf-8"))
+        self.render_page(tab=tab)
 
     def do_POST(self):
-        global LATEST_CSV, LATEST_CSV_NAME
+        global CACHED_FOLDERS, CACHED_PRINCIPALS
         parsed = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(parsed.query)
         length = int(self.headers.get("Content-Length", 0))
         post = urllib.parse.parse_qs(self.rfile.read(length).decode("utf-8"))
 
-        tab = post.get("tab", qs.get("tab", ["logo"]))[0]
+        tab = post.get("active_tab", qs.get("tab", ["logo"]))[0]
         action = post.get("action", [""])[0]
+
         bo_server = post.get("bo_server", ["https://reportsdev.tripstax.com"])[0].strip().rstrip("/")
         username = post.get("username", ["Administrator"])[0].strip()
         password = post.get("password", [""])[0]
         auth_type = post.get("auth_type", ["secEnterprise"])[0]
 
-        folder_kw = post.get("folder_kw", [""])[0].strip()
-        folder_id = post.get("folder_id_manual", [""])[0].strip() or post.get("folder_id_select", [""])[0].strip()
-        include_sub = "include_subfolders" in post
+        folder_search = post.get("folder_search", [""])[0]
+        selected_folder_id = post.get("selected_folder_id", [""])[0]
+        manual_folder_id = post.get("manual_folder_id", [""])[0]
+        include_subfolders = "include_subfolders" in post
+        active_folder_id = manual_folder_id.strip() or selected_folder_id.strip()
+
         new_logo = post.get("new_logo", ["boimg://new_logo.png"])[0].strip()
         dry_run = "dry_run" in post
-        backup_root = post.get("backup_root", [DEFAULT_BACKUP_DIR])[0].strip() or DEFAULT_BACKUP_DIR
 
-        principal_kw = post.get("principal_kw", [""])[0].strip()
-        principal_id = post.get("principal_id_manual", [""])[0].strip() or post.get("principal_id_select", [""])[0].strip()
-        audit_root_id = post.get("audit_root_id", [""])[0].strip()
+        principal_search = post.get("principal_search", [""])[0]
+        selected_principal_id = post.get("selected_principal_id", [""])[0]
         include_inherited = "include_inherited" in post
 
-        state = {
-            "tab": tab, "bo_server": bo_server, "username": username, "password": password,
-            "auth_type": auth_type, "folder_kw": folder_kw, "folder_id": folder_id,
-            "include_subfolders": include_sub, "new_logo": new_logo, "dry_run": dry_run,
-            "backup_root": backup_root, "principal_kw": principal_kw, "principal_id": principal_id,
-            "audit_root_id": audit_root_id, "include_inherited": include_inherited
-        }
+        old_sender_filter = post.get("old_sender_filter", [""])[0].strip()
+        new_sender_email = post.get("new_sender_email", [""])[0].strip()
 
+        banner_html = ""
+        results_html = ""
         base_url = f"{bo_server}/biprws"
         headers = None
 
         try:
-            if action == "search_folders":
+            if action.startswith("sched_"):
+                schedules = load_schedules()
+                target_sid = post.get("sched_id", [""])[0]
+                if action == "sched_delete":
+                    schedules = [s for s in schedules if s["id"] != target_sid]
+                    save_schedules(schedules)
+                    banner_html = '<div class="alert alert-info">Schedule removed.</div>'
+                elif action == "sched_toggle":
+                    for s in schedules:
+                        if s["id"] == target_sid:
+                            s["enabled"] = not s.get("enabled", True)
+                    save_schedules(schedules)
+                    banner_html = '<div class="alert alert-info">Schedule state toggled.</div>'
+                elif action == "sched_run_now":
+                    for s in schedules:
+                        if s["id"] == target_sid:
+                            msg = execute_schedule_item(s)
+                            s["last_status"] = f"{datetime.datetime.now().strftime('%Y-%m-%d %H:%M')} (Manual) - {msg}"
+                            banner_html = f'<div class="alert alert-info">{html.escape(s["last_status"])}</div>'
+                    save_schedules(schedules)
+            else:
                 headers = bo_login(base_url, username, password, auth_type)
-                found = search_folders_with_paths(base_url, headers, folder_kw)
-                state["folders"] = found
-                if found and not folder_id:
-                    state["folder_id"] = found[0]["id"]
-                state["alert_html"] = f'<div class="alert alert-info">Found <strong>{len(found)}</strong> matching folder(s) in repository.</div>'
 
-            elif action == "run_logo":
-                if not folder_id:
-                    raise ValueError("Please search and select a Folder or enter a Folder SI_ID.")
-                headers = bo_login(base_url, username, password, auth_type)
-                reports = get_webi_reports(base_url, headers, folder_id, include_sub)
-                csv_rows = [["Report ID", "Report Name", "Status", "Details"]]
-                tbody = ""
-                ok_cnt = skip_cnt = fail_cnt = 0
+                if action == "search_folders":
+                    CACHED_FOLDERS = search_folders_with_paths(base_url, headers, folder_search)
+                    banner_html = f'<div class="alert alert-info">Loaded {len(CACHED_FOLDERS)} matching folder path(s).</div>'
 
-                for rep in reports:
-                    did = rep.get("SI_ID")
-                    dname = rep.get("SI_NAME")
-                    status, detail = process_single_logo_report(base_url, headers, did, new_logo, dry_run)
-                    if status in ("SUCCESS", "PREVIEW"):
-                        ok_cnt += 1
-                        pill = f'<span class="pill pill-success">{status}</span>'
-                    elif status == "SKIPPED":
-                        skip_cnt += 1
-                        pill = '<span class="pill pill-skip">SKIPPED</span>'
-                    else:
-                        fail_cnt += 1
-                        pill = '<span class="pill pill-fail">FAILED</span>'
-                    tbody += f"<tr><td>{did}</td><td>{html.escape(str(dname))}</td><td>{pill}</td><td>{html.escape(detail)}</td></tr>"
-                    csv_rows.append([did, dname, status, detail])
+                elif action == "run_logo":
+                    if not active_folder_id:
+                        raise ValueError("Please select or enter a Target Folder ID.")
+                    t0 = time.time()
+                    rows = run_logo_updater(base_url, headers, active_folder_id, include_subfolders, new_logo, dry_run)
+                    elapsed = round(time.time() - t0, 2)
+                    mode = "DRY RUN PREVIEW" if dry_run else "LIVE UPDATE"
+                    results_html = build_results_table(
+                        ["Report ID", "Report Name", "Status", "Details"], rows,
+                        f"{mode} // Folder {active_folder_id} ({elapsed}s)"
+                    )
 
-                buf = io.StringIO()
-                csv.writer(buf).writerows(csv_rows)
-                LATEST_CSV = buf.getvalue()
-                LATEST_CSV_NAME = f"bo_logo_audit_{folder_id}.csv"
-                state["results_html"] = f"""
-                <div class="card">
-                    <h3>Audit Results ({'Dry Run Preview' if dry_run else 'Live Update'})</h3>
-                    <div class="metrics">
-                        <div class="metric"><div class="num">{len(reports)}</div><div class="lbl">Total Scanned</div></div>
-                        <div class="metric"><div class="num">{ok_cnt}</div><div class="lbl">Matched / Updated</div></div>
-                        <div class="metric"><div class="num">{skip_cnt}</div><div class="lbl">Skipped</div></div>
-                        <div class="metric"><div class="num">{fail_cnt}</div><div class="lbl">Failed</div></div>
-                    </div>
-                    <div class="inline-row" style="justify-content:space-between;margin-bottom:10px;">
-                        <a href="/download.csv" class="btn-csv btn-success">Download CSV Audit Log</a>
-                        <input type="text" id="tblFilter" onkeyup="filterTable()" placeholder="Filter results..." style="max-width:260px;">
-                    </div>
-                    <table id="resTable">
-                        <thead><tr><th>Report ID</th><th>Report Name</th><th>Status</th><th>Details</th></tr></thead>
-                        <tbody>{tbody}</tbody>
-                    </table>
-                </div>"""
+                elif action == "run_backup_now":
+                    if not active_folder_id:
+                        raise ValueError("Please select or enter a Target Folder ID.")
+                    rows, saved_dir = run_folder_backup(base_url, headers, active_folder_id, include_subfolders, "Manual")
+                    results_html = build_results_table(
+                        ["Report ID", "Report Name", "Status", "Details"], rows,
+                        f"Saved to {saved_dir}"
+                    )
 
-            elif action == "run_backup_now":
-                if not folder_id:
-                    raise ValueError("Please search and select a Folder or enter a Folder SI_ID.")
-                saved_dir, rows = run_folder_backup(
-                    bo_server, username, password, auth_type, folder_id, include_sub, backup_root, "Manual"
-                )
-                csv_rows = [["Report ID", "Report Name", "Status", "Details"]]
-                tbody = ""
-                ok_cnt = fail_cnt = 0
-                for did, dname, status, detail in rows:
-                    if status == "SUCCESS":
-                        ok_cnt += 1
-                        pill = '<span class="pill pill-success">SUCCESS</span>'
-                    else:
-                        fail_cnt += 1
-                        pill = '<span class="pill pill-fail">FAILED</span>'
-                    tbody += f"<tr><td>{did}</td><td>{html.escape(str(dname))}</td><td>{pill}</td><td>{html.escape(detail)}</td></tr>"
-                    csv_rows.append([did, dname, status, detail])
-
-                buf = io.StringIO()
-                csv.writer(buf).writerows(csv_rows)
-                LATEST_CSV = buf.getvalue()
-                LATEST_CSV_NAME = f"bo_backup_manifest_{folder_id}.csv"
-                state["alert_html"] = f'<div class="alert alert-info">Backup saved to: <code>{html.escape(saved_dir)}</code></div>'
-                state["results_html"] = f"""
-                <div class="card">
-                    <h3>Backup Manifest (.wid Export)</h3>
-                    <div class="metrics">
-                        <div class="metric"><div class="num">{len(rows)}</div><div class="lbl">Total Reports</div></div>
-                        <div class="metric"><div class="num">{ok_cnt}</div><div class="lbl">Exported</div></div>
-                        <div class="metric"><div class="num">0</div><div class="lbl">Skipped</div></div>
-                        <div class="metric"><div class="num">{fail_cnt}</div><div class="lbl">Failed</div></div>
-                    </div>
-                    <a href="/download.csv" class="btn-csv btn-success">Download Backup Manifest (CSV)</a>
-                    <table id="resTable">
-                        <thead><tr><th>Report ID</th><th>Report Name</th><th>Status</th><th>Details</th></tr></thead>
-                        <tbody>{tbody}</tbody>
-                    </table>
-                </div>"""
-
-            elif action == "add_schedule":
-                if not folder_id:
-                    raise ValueError("Please select a Folder or enter a Folder SI_ID before saving a schedule.")
-                headers = bo_login(base_url, username, password, auth_type)
-                folder_label = resolve_folder_path(base_url, headers, folder_id, {})
-                with SCHEDULER_LOCK:
+                elif action == "add_schedule":
+                    if not active_folder_id:
+                        raise ValueError("Please select or enter a Target Folder ID.")
                     schedules = load_schedules()
                     schedules.append({
                         "id": str(int(time.time() * 1000)),
@@ -957,113 +906,251 @@ class BOPortalHandler(BaseHTTPRequestHandler):
                         "username": username,
                         "password": password,
                         "auth_type": auth_type,
-                        "folder_id": folder_id,
-                        "folder_label": f"{folder_label} (ID: {folder_id})",
-                        "include_subfolders": include_sub,
-                        "backup_root": backup_root,
+                        "folder_id": active_folder_id,
+                        "include_subfolders": include_subfolders,
                         "frequency": post.get("frequency", ["Daily"])[0],
                         "run_time": post.get("run_time", ["02:00"])[0],
-                        "day_of_week": post.get("day_of_week", ["0"])[0],
+                        "day_of_week": post.get("day_of_week", ["Monday"])[0],
                         "day_of_month": post.get("day_of_month", ["1"])[0],
                         "enabled": True,
-                        "last_run": "Never",
-                        "last_status": "Scheduled"
+                        "last_run_date": "",
+                        "last_status": "Pending first run"
                     })
                     save_schedules(schedules)
-                state["alert_html"] = '<div class="alert alert-info">Recurring backup schedule saved successfully.</div>'
+                    banner_html = f'<div class="alert alert-info">Recurring schedule saved for Folder ID {html.escape(active_folder_id)}.</div>'
 
-            elif action.startswith("run_sched_"):
-                sid = action.replace("run_sched_", "")
-                with SCHEDULER_LOCK:
-                    schedules = load_schedules()
-                    for s in schedules:
-                        if s["id"] == sid:
-                            execute_schedule_item(s)
-                            state["alert_html"] = f'<div class="alert alert-info">Executed schedule for <strong>{html.escape(s.get("folder_label", ""))}</strong>: {html.escape(s.get("last_status", ""))}</div>'
-                    save_schedules(schedules)
+                elif action == "search_principals":
+                    CACHED_PRINCIPALS = search_principals(base_url, headers, principal_search)
+                    banner_html = f'<div class="alert alert-info">Loaded {len(CACHED_PRINCIPALS)} matching principal(s).</div>'
 
-            elif action.startswith("toggle_sched_"):
-                sid = action.replace("toggle_sched_", "")
-                with SCHEDULER_LOCK:
-                    schedules = load_schedules()
-                    for s in schedules:
-                        if s["id"] == sid:
-                            s["enabled"] = not s.get("enabled", True)
-                    save_schedules(schedules)
+                elif action == "run_audit":
+                    if not selected_principal_id:
+                        raise ValueError("Please search and select a User or User Group first.")
+                    rows = run_permission_audit(base_url, headers, selected_principal_id, include_inherited)
+                    results_html = build_results_table(
+                        ["Folder ID", "Full Folder Path", "Granted Via", "Access Levels"], rows,
+                        f"Audit Complete // {len(rows)} Accessible Folder(s)"
+                    )
 
-            elif action.startswith("del_sched_"):
-                sid = action.replace("del_sched_", "")
-                with SCHEDULER_LOCK:
-                    schedules = [s for s in load_schedules() if s["id"] != sid]
-                    save_schedules(schedules)
-
-            elif action == "search_principals":
-                headers = bo_login(base_url, username, password, auth_type)
-                found = search_principals(base_url, headers, principal_kw)
-                state["principals"] = found
-                if found and not principal_id:
-                    state["principal_id"] = found[0]["id"]
-                state["alert_html"] = f'<div class="alert alert-info">Found <strong>{len(found)}</strong> matching User(s) / User Group(s).</div>'
-
-            elif action == "run_audit":
-                if not principal_id:
-                    raise ValueError("Please search and select a User/Group or enter a Principal SI_ID.")
-                headers = bo_login(base_url, username, password, auth_type)
-                eff_principals, scanned_cnt, audit_rows = run_principal_folder_audit(
-                    base_url, headers, principal_id, audit_root_id, include_inherited
-                )
-                csv_rows = [["Folder ID", "Full Folder Path", "Granted Via (User/Group)", "Access Level", "Permission Scope"]]
-                tbody = ""
-                for fid, fpath, granted_via, role, scope in audit_rows:
-                    pill = '<span class="pill pill-success">Explicit</span>' if scope == "Explicit" else '<span class="pill pill-skip">Inherited</span>'
-                    tbody += f"<tr><td>{fid}</td><td>{html.escape(fpath)}</td><td>{html.escape(granted_via)}</td><td><strong>{html.escape(role)}</strong></td><td>{pill}</td></tr>"
-                    csv_rows.append([fid, fpath, granted_via, role, scope])
-
-                buf = io.StringIO()
-                csv.writer(buf).writerows(csv_rows)
-                LATEST_CSV = buf.getvalue()
-                LATEST_CSV_NAME = f"bo_permission_audit_{principal_id}.csv"
-
-                chain_str = ", ".join(eff_principals.values())
-                state["results_html"] = f"""
-                <div class="card">
-                    <h3>Folder Access Audit Results</h3>
-                    <p style="font-size:13px;color:#475569;"><strong>Effective Identities Checked:</strong> {html.escape(chain_str)}</p>
-                    <div class="metrics">
-                        <div class="metric"><div class="num">{scanned_cnt}</div><div class="lbl">Folders Scanned</div></div>
-                        <div class="metric"><div class="num">{len(audit_rows)}</div><div class="lbl">Accessible Entries</div></div>
-                        <div class="metric"><div class="num">{len(eff_principals)}</div><div class="lbl">User + Group Chain</div></div>
-                        <div class="metric"><div class="num">{sum(1 for r in audit_rows if r[4] == 'Explicit')}</div><div class="lbl">Explicit Grants</div></div>
-                    </div>
-                    <div class="inline-row" style="justify-content:space-between;margin-bottom:10px;">
-                        <a href="/download.csv" class="btn-csv btn-success">Download Permission Audit (CSV)</a>
-                        <input type="text" id="tblFilter" onkeyup="filterTable()" placeholder="Filter folder path or role..." style="max-width:280px;">
-                    </div>
-                    <table id="resTable">
-                        <thead><tr><th>Folder ID</th><th>Full Folder Path</th><th>Granted Via</th><th>Access Level</th><th>Scope</th></tr></thead>
-                        <tbody>{tbody if tbody else '<tr><td colspan="5" style="text-align:center;color:#64748b;">No matching folder permissions found for this user/group.</td></tr>'}</tbody>
-                    </table>
-                </div>"""
+                elif action == "run_email_update":
+                    if not active_folder_id:
+                        raise ValueError("Please select or enter a Target Folder ID.")
+                    if not old_sender_filter or not new_sender_email:
+                        raise ValueError("Provide both Old Sender Email/Domain and New Sender Email.")
+                    rows = run_sender_email_update(
+                        base_url, headers, active_folder_id, include_subfolders,
+                        old_sender_filter, new_sender_email, dry_run
+                    )
+                    mode = "DRY RUN PREVIEW" if dry_run else "LIVE UPDATE"
+                    results_html = build_results_table(
+                        ["Instance ID", "Report Name", "Status", "Details"], rows,
+                        f"{mode} // Folder {active_folder_id}"
+                    )
 
         except Exception as e:
-            state["alert_html"] = f'<div class="alert alert-err"><strong>Error:</strong> {html.escape(str(e))}</div>'
+            err_detail = e.response.text if hasattr(e, "response") and e.response is not None else str(e)
+            banner_html = f'<div class="alert alert-err"><strong>Error:</strong> {html.escape(err_detail)}</div>'
         finally:
-            if headers:
-                bo_logoff(base_url, headers)
+            bo_logoff(base_url, headers)
+
+        self.render_page(
+            tab=tab, bo_server=bo_server, username=username, password=password, auth_type=auth_type,
+            folder_search=folder_search, selected_folder_id=selected_folder_id,
+            manual_folder_id=manual_folder_id, include_subfolders=include_subfolders,
+            new_logo=new_logo, dry_run=dry_run, principal_search=principal_search,
+            selected_principal_id=selected_principal_id, include_inherited=include_inherited,
+            old_sender_filter=old_sender_filter, new_sender_email=new_sender_email,
+            banner_html=banner_html, results_html=results_html
+        )
+
+    def render_page(
+        self, tab="logo", bo_server="https://reportsdev.tripstax.com", username="Administrator",
+        password="", auth_type="secEnterprise", folder_search="", selected_folder_id="",
+        manual_folder_id="", include_subfolders=True, new_logo="boimg://new_logo.png", dry_run=True,
+        principal_search="", selected_principal_id="", include_inherited=True,
+        old_sender_filter="", new_sender_email="", banner_html="", results_html=""
+    ):
+        titles = {
+            "logo": "Bulk Logo Updater (Batched + Parallel)",
+            "backup": "Folder Backup (.wid) & Scheduler",
+            "audit": "User / Group Permission Audit",
+            "email": "Bulk Sender Email Updater"
+        }
+
+        if tab == "logo":
+            module_body = render_folder_selector(folder_search, selected_folder_id, manual_folder_id, include_subfolders) + f"""
+            <div class="card">
+                <div class="card-hdr"><span>03 // Logo Replacement Parameters</span><span>Target: bores://% + Stretch</span></div>
+                <div style="max-width:460px;">
+                    <label>New Server Image Reference</label>
+                    <input type="text" name="new_logo" value="{html.escape(new_logo)}">
+                </div>
+                <div class="bar-actions">
+                    <div class="chk-row">
+                        <label><input type="checkbox" name="dry_run" {"checked" if dry_run else ""}> Dry Run Mode (Preview Only)</label>
+                    </div>
+                    <button type="submit" name="action" value="run_logo" class="btn">Execute Logo Scan / Update</button>
+                </div>
+            </div>
+            """
+
+        elif tab == "backup":
+            schedules = load_schedules()
+            sched_rows = ""
+            for s in schedules:
+                state_lbl = "ACTIVE" if s.get("enabled", True) else "PAUSED"
+                sched_rows += f"""
+                <tr>
+                    <td>{html.escape(str(s['folder_id']))}</td>
+                    <td>{html.escape(s['frequency'])} @ {html.escape(s['run_time'])}</td>
+                    <td><span class="pill {'pill-UPDATED' if state_lbl == 'ACTIVE' else 'pill-SKIPPED'}">{state_lbl}</span></td>
+                    <td>{html.escape(s.get('last_status', ''))}</td>
+                    <td>
+                        <form method="POST" action="/?tab=backup" style="display:inline-flex; gap:5px;">
+                            <input type="hidden" name="active_tab" value="backup">
+                            <input type="hidden" name="sched_id" value="{s['id']}">
+                            <button type="submit" name="action" value="sched_run_now" class="btn btn-xs">Run Now</button>
+                            <button type="submit" name="action" value="sched_toggle" class="btn btn-sec btn-xs">Toggle</button>
+                            <button type="submit" name="action" value="sched_delete" class="btn btn-err">Del</button>
+                        </form>
+                    </td>
+                </tr>
+                """
+
+            module_body = render_folder_selector(folder_search, selected_folder_id, manual_folder_id, include_subfolders) + f"""
+            <div class="card">
+                <div class="card-hdr"><span>03 // On-Demand &amp; Scheduled .wid Backup</span><span>Dir: {html.escape(BACKUP_ROOT)}</span></div>
+                <div class="grid-3">
+                    <div>
+                        <label>Schedule Frequency</label>
+                        <select name="frequency">
+                            <option value="Daily">Daily</option>
+                            <option value="Weekly">Weekly</option>
+                            <option value="Monthly">Monthly</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label>Run Time (24h)</label>
+                        <input type="time" name="run_time" value="02:00">
+                    </div>
+                    <div>
+                        <label>Weekday (for Weekly)</label>
+                        <select name="day_of_week">
+                            <option value="Monday">Monday</option>
+                            <option value="Tuesday">Tuesday</option>
+                            <option value="Wednesday">Wednesday</option>
+                            <option value="Thursday">Thursday</option>
+                            <option value="Friday">Friday</option>
+                            <option value="Saturday">Saturday</option>
+                            <option value="Sunday">Sunday</option>
+                        </select>
+                    </div>
+                </div>
+                <div class="bar-actions">
+                    <button type="submit" name="action" value="run_backup_now" class="btn btn-ok">Run Instant Backup (.wid)</button>
+                    <button type="submit" name="action" value="add_schedule" class="btn">Save Recurring Schedule</button>
+                </div>
+            </div>
+            <div class="card">
+                <div class="card-hdr"><span>04 // Active Cron Backup Jobs</span><span>Auto-Recovery Enabled</span></div>
+                <table>
+                    <thead><tr><th>Folder ID</th><th>Schedule</th><th>State</th><th>Last Execution</th><th>Actions</th></tr></thead>
+                    <tbody>{sched_rows or '<tr><td colspan="5" style="color:var(--muted);">No recurring backup schedules saved yet.</td></tr>'}</tbody>
+                </table>
+            </div>
+            """
+
+        elif tab == "audit":
+            p_opts = '<option value="">-- Search User or User Group above --</option>'
+            for p in CACHED_PRINCIPALS:
+                sel = "selected" if str(p["id"]) == str(selected_principal_id) else ""
+                p_opts += f'<option value="{p["id"]}" {sel}>{html.escape(p["label"])}</option>'
+
+            module_body = f"""
+            <div class="card">
+                <div class="card-hdr"><span>02 // Principal Selection</span><span>Direct + Nested Group Resolution</span></div>
+                <div class="inline">
+                    <div>
+                        <label>Search User or Group Name</label>
+                        <input type="text" name="principal_search" value="{html.escape(principal_search)}" placeholder="e.g. Finance or John">
+                    </div>
+                    <div style="flex:0;">
+                        <button type="submit" name="action" value="search_principals" class="btn btn-sec">Search</button>
+                    </div>
+                </div>
+                <div style="margin-top:10px;">
+                    <label>Select User or User Group</label>
+                    <select name="selected_principal_id">{p_opts}</select>
+                </div>
+                <div class="bar-actions">
+                    <div class="chk-row">
+                        <label><input type="checkbox" name="include_inherited" {"checked" if include_inherited else ""}> Include Inherited &amp; Parent Group Rights</label>
+                    </div>
+                    <button type="submit" name="action" value="run_audit" class="btn">Audit Accessible Folders</button>
+                </div>
+            </div>
+            """
+
+        else:
+            module_body = render_folder_selector(folder_search, selected_folder_id, manual_folder_id, include_subfolders) + f"""
+            <div class="card">
+                <div class="card-hdr"><span>03 // Recurring Instance SMTP Sender Rules</span><span>Exact Email or Domain Match</span></div>
+                <div class="grid-2" style="grid-template-columns: 1fr 1fr;">
+                    <div>
+                        <label>Old Sender Email or Domain Filter</label>
+                        <input type="text" name="old_sender_filter" value="{html.escape(old_sender_filter)}" placeholder="e.g. old@company.com or company.com">
+                    </div>
+                    <div>
+                        <label>New Sender Email Address</label>
+                        <input type="text" name="new_sender_email" value="{html.escape(new_sender_email)}" placeholder="e.g. reports@newdomain.com">
+                    </div>
+                </div>
+                <div class="bar-actions">
+                    <div class="chk-row">
+                        <label><input type="checkbox" name="dry_run" {"checked" if dry_run else ""}> Dry Run Mode (Preview Only)</label>
+                    </div>
+                    <button type="submit" name="action" value="run_email_update" class="btn">Scan / Update Schedules</button>
+                </div>
+            </div>
+            """
+
+        local_ip = get_local_ip()
+        rendered = render_template(PORTAL_HTML, {
+            "__NAV_LOGO__": "active" if tab == "logo" else "",
+            "__NAV_BACKUP__": "active" if tab == "backup" else "",
+            "__NAV_AUDIT__": "active" if tab == "audit" else "",
+            "__NAV_EMAIL__": "active" if tab == "email" else "",
+            "__NETWORK_URL__": f"http://{local_ip}:{PORT}",
+            "__HEARTBEAT__": LAST_HEARTBEAT,
+            "__PAGE_TITLE__": titles.get(tab, titles["logo"]),
+            "__BANNER_HTML__": banner_html,
+            "__ACTIVE_TAB__": tab,
+            "__BO_SERVER__": html.escape(bo_server),
+            "__USERNAME__": html.escape(username),
+            "__PASSWORD__": html.escape(password),
+            "__SEL_ENT__": "selected" if auth_type == "secEnterprise" else "",
+            "__SEL_LDAP__": "selected" if auth_type == "secLDAP" else "",
+            "__SEL_AD__": "selected" if auth_type == "secWinAD" else "",
+            "__MODULE_BODY__": module_body,
+            "__RESULTS_HTML__": results_html
+        })
 
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.end_headers()
-        self.wfile.write(render_page(state).encode("utf-8"))
+        self.wfile.write(rendered.encode("utf-8"))
 
 
 if __name__ == "__main__":
+    os.makedirs(BACKUP_ROOT, exist_ok=True)
     t = threading.Thread(target=scheduler_worker, daemon=True)
     t.start()
-    server = ThreadingHTTPServer(("0.0.0.0", PORT), BOPortalHandler)
+
+    ip_addr = get_local_ip()
+    server = ThreadingHTTPServer(("0.0.0.0", PORT), PortalHandler)
     print("==========================================================")
-    print("SAP BusinessObjects Admin Automation Portal is LIVE!")
+    print("SAP BO NEXUS // Admin Automation Portal is LIVE!")
     print(f"Local URL   : http://localhost:{PORT}")
-    print(f"Network URL : http://{get_local_ip()}:{PORT}")
+    print(f"Network URL : http://{ip_addr}:{PORT}")
     print("==========================================================")
     server.serve_forever()
