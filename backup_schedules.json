@@ -16,6 +16,7 @@
     "enabled": false,
     "last_run_date": "2026-12-02",
     "last_status": "OK (4/4 exported) -> C:\\Development\\BO SDK\\Backup\\Original Reports_56056\\2026-12-02_17-41-21_Daily",
-    "last_run_timestamp": "2026-12-02 17:41:19"
+    "last_run_timestamp": "2026-12-02 17:41:19",
+    "active": false
   }
 ]
