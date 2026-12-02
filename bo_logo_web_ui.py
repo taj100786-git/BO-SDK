@@ -19,6 +19,8 @@ PORT = 8888
 BACKUP_ROOT = r"C:\Development\BO SDK\Backup"
 SCHEDULE_FILE = r"C:\Development\BO SDK\backup_schedules.json"
 SCHEDULE_LOCK = threading.Lock()
+AUDIT_CSV_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sap_bo_audit.csv")
+AUDIT_CSV_LOCK = threading.Lock()
 LAST_HEARTBEAT = "Initializing..."
 
 # ==============================================================================
@@ -39,6 +41,99 @@ ACTIVE_SESSION = {}
 ACTIVE_SESSION_LOCK = threading.Lock()
 SESSION_COOKIE_NAME = "bo_nexus_session"
 SESSION_TTL_SECONDS = 8 * 60 * 60
+
+
+
+# ==============================================================================
+# APPEND-ONLY CSV TASK AUDIT
+# ==============================================================================
+AUDIT_FIELDS = [
+    "run_id", "started_at", "completed_at", "duration_seconds", "task_type",
+    "execution_mode", "bo_server", "bo_username", "auth_type", "folder_id",
+    "include_subfolders", "run_status", "total_items", "success_items",
+    "skipped_items", "failed_items", "summary", "object_id", "object_name",
+    "object_type", "item_status", "old_value", "new_value", "details",
+    "file_path", "file_size_bytes"
+]
+
+def init_audit_csv():
+    """Create the CSV audit file and header when it does not exist."""
+    with AUDIT_CSV_LOCK:
+        if not os.path.exists(AUDIT_CSV_PATH) or os.path.getsize(AUDIT_CSV_PATH) == 0:
+            os.makedirs(os.path.dirname(AUDIT_CSV_PATH), exist_ok=True)
+            with open(AUDIT_CSV_PATH, "w", newline="", encoding="utf-8-sig") as f:
+                csv.DictWriter(f, fieldnames=AUDIT_FIELDS).writeheader()
+
+def store_task_audit(task_type, rows, *, started_at=None, duration_seconds=0,
+                     bo_server="", username="", auth_type="", folder_id="",
+                     include_subfolders=None, execution_mode="LIVE", summary="",
+                     backup_directory="", overall_status=None, object_type=""):
+    """Append one row per item to CSV. No passwords or logon tokens are recorded."""
+    init_audit_csv()
+    rows = rows or []
+    now = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+    started = started_at or now
+    def status_of(row):
+        return str(row[2]) if len(row) > 2 else "INFO"
+    success = sum(1 for r in rows if any(x in status_of(r).upper() for x in ("UPDATED", "BACKED UP", "PREVIEW MATCH", "INVENTORY", "ACCESS")))
+    skipped = sum(1 for r in rows if "SKIPPED" in status_of(r).upper())
+    failed = sum(1 for r in rows if "FAILED" in status_of(r).upper())
+    if overall_status:
+        run_status = overall_status
+    elif failed and success:
+        run_status = "PARTIAL_SUCCESS"
+    elif failed:
+        run_status = "FAILED"
+    else:
+        run_status = "SUCCESS"
+    run_id = secrets.token_hex(8)
+    common = {
+        "run_id": run_id, "started_at": started, "completed_at": now,
+        "duration_seconds": round(float(duration_seconds or 0), 2),
+        "task_type": task_type, "execution_mode": execution_mode,
+        "bo_server": bo_server, "bo_username": username, "auth_type": auth_type,
+        "folder_id": str(folder_id or ""),
+        "include_subfolders": "" if include_subfolders is None else int(bool(include_subfolders)),
+        "run_status": run_status, "total_items": len(rows), "success_items": success,
+        "skipped_items": skipped, "failed_items": failed, "summary": summary
+    }
+    records = []
+    for row in rows:
+        vals = list(row) + [""] * max(0, 4 - len(row))
+        obj_id, obj_name, item_status, details = vals[:4]
+        details = str(details)
+        file_path = ""
+        file_size = ""
+        old_value = ""
+        new_value = ""
+        import re
+        if task_type == "SENDER_EMAIL_UPDATE":
+            match = re.search(r"Changed '(.*?)' -> '(.*?)'", details)
+            if not match:
+                match = re.search(r"([^ ]+@[^ ]+)\s+-->\s+([^ ]+@[^ ]+)", details)
+            if match:
+                old_value, new_value = match.group(1).strip(" '"), match.group(2).strip(" '")
+        elif task_type == "LOGO_REPLACEMENT":
+            if "new reference:" in details:
+                new_value = details.split("new reference:", 1)[-1].strip()
+            if "old reference(s):" in details:
+                old_value = details.split("old reference(s):", 1)[-1].split("; new reference:", 1)[0].strip()
+        if task_type in ("REPORT_BACKUP", "SCHEDULED_REPORT_BACKUP"):
+            m = re.search(r"Saved (.+?\.wid) \(([0-9.]+) KB\)", details)
+            if m:
+                file_path = os.path.join(backup_directory, m.group(1)) if backup_directory else m.group(1)
+                file_size = int(float(m.group(2)) * 1024)
+        records.append({**common, "object_id": obj_id, "object_name": obj_name,
+                        "object_type": object_type or task_type, "item_status": item_status,
+                        "old_value": old_value, "new_value": new_value, "details": details,
+                        "file_path": file_path, "file_size_bytes": file_size})
+    if not records:
+        records.append({**common, "object_type": object_type or task_type})
+    with AUDIT_CSV_LOCK:
+        with open(AUDIT_CSV_PATH, "a", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=AUDIT_FIELDS, extrasaction="ignore")
+            writer.writerows(records)
+    return run_id
 
 
 def get_pooled_headers(base_url, username, password, auth_type, force_refresh=False):
@@ -125,10 +220,11 @@ def resolve_folder_full_path(base_url, creds, folder_id, cache):
 def search_folders_with_paths(base_url, creds, search_term):
     safe_term = search_term.replace("'", "''").strip()
     where_clause = f"AND SI_NAME LIKE '%{safe_term}%'" if safe_term else ""
-    entries = cms_query(
+    # Folder lookup must not silently stop at the first 100 matches.
+    entries = cms_query_all_by_id(
         base_url, creds,
-        f"SELECT TOP 100 SI_ID, SI_NAME, SI_PARENTID FROM CI_INFOOBJECTS "
-        f"WHERE SI_KIND = 'Folder' {where_clause} ORDER BY SI_NAME ASC"
+        "SI_ID, SI_NAME, SI_PARENTID",
+        f"SI_KIND = 'Folder' {where_clause}"
     )
     cache = {}
     results = []
@@ -140,13 +236,67 @@ def search_folders_with_paths(base_url, creds, search_term):
     return results
 
 
-def get_webi_reports(base_url, creds, folder_id, include_subfolders):
-    relation = f"SI_ANCESTOR = {folder_id}" if include_subfolders else f"SI_PARENTID = {folder_id}"
-    return cms_query(
-        base_url, creds,
-        f"SELECT TOP 1000 SI_ID, SI_NAME FROM CI_INFOOBJECTS "
-        f"WHERE SI_KIND = 'Webi' AND SI_INSTANCE = 0 AND {relation}"
-    )
+def cms_query_all_by_id(base_url, creds, select_fields, where_clause, page_size=1000):
+    """Read all matching CMS objects in stable SI_ID pages, avoiding TOP-result truncation."""
+    all_entries = []
+    last_id = 0
+    while True:
+        query = (f"SELECT TOP {int(page_size)} {select_fields} FROM CI_INFOOBJECTS "
+                 f"WHERE ({where_clause}) AND SI_ID > {last_id} ORDER BY SI_ID ASC")
+        page = cms_query(base_url, creds, query)
+        if not page:
+            break
+        all_entries.extend(page)
+        ids = [int(item.get("SI_ID", 0)) for item in page if str(item.get("SI_ID", "")).isdigit()]
+        if not ids:
+            break
+        next_last = max(ids)
+        if next_last <= last_id or len(page) < page_size:
+            break
+        last_id = next_last
+    return all_entries
+
+
+def get_webi_reports(base_url, creds, folder_id=None, include_subfolders=True):
+    """Return every WebI document in a folder scope, or across the accessible repository."""
+    if folder_id in (None, "", "ALL"):
+        where = "SI_KIND = 'Webi' AND SI_INSTANCE = 0"
+    else:
+        folder_id = int(folder_id)
+        relation = f"SI_ANCESTOR = {folder_id}" if include_subfolders else f"SI_PARENTID = {folder_id}"
+        where = f"SI_KIND = 'Webi' AND SI_INSTANCE = 0 AND {relation}"
+    return cms_query_all_by_id(base_url, creds, "SI_ID, SI_NAME, SI_PARENTID", where)
+
+
+def run_repository_inventory(base_url, creds, folder_id=None, include_subfolders=True):
+    """Inventory folders and WebI documents, including resolved repository paths."""
+    if folder_id in (None, "", "ALL"):
+        folder_where = "SI_KIND = 'Folder'"
+    else:
+        folder_id = int(folder_id)
+        relation = f"(SI_ID = {folder_id} OR SI_ANCESTOR = {folder_id})" if include_subfolders else f"SI_ID = {folder_id}"
+        folder_where = f"SI_KIND = 'Folder' AND {relation}"
+    folders = cms_query_all_by_id(base_url, creds, "SI_ID, SI_NAME, SI_PARENTID", folder_where)
+    reports = get_webi_reports(base_url, creds, folder_id, include_subfolders)
+    path_cache = {}
+    rows = []
+    for folder in folders:
+        fid = folder.get("SI_ID")
+        try:
+            path = resolve_folder_full_path(base_url, creds, fid, path_cache)
+        except Exception:
+            path = f"Folder_{fid}"
+        rows.append([fid, folder.get("SI_NAME", ""), "INVENTORY", f"Folder | {path}"])
+    for report in reports:
+        rid = report.get("SI_ID")
+        parent_id = report.get("SI_PARENTID")
+        try:
+            path = resolve_folder_full_path(base_url, creds, parent_id, path_cache) if parent_id else ""
+        except Exception:
+            path = f"Folder_{parent_id}"
+        rows.append([rid, report.get("SI_NAME", ""), "INVENTORY", f"WebI | {path}"])
+    rows.sort(key=lambda r: (str(r[3]).lower(), str(r[1]).lower(), str(r[0])))
+    return rows
 
 
 def sanitize_filename(name):
@@ -160,6 +310,7 @@ def sanitize_filename(name):
 # ==============================================================================
 def _process_single_logo_doc(base_url, creds, doc_id, doc_name, new_logo, dry_run):
     matches_found = 0
+    old_logo_refs = []
     try:
         res = bo_request("GET", f"{base_url}/raylight/v1/documents/{doc_id}/reports", base_url, creds, timeout=45)
         res.raise_for_status()
@@ -193,15 +344,19 @@ def _process_single_logo_doc(base_url, creds, doc_id, doc_name, new_logo, dry_ru
 
                 if src.lower().startswith("bores://") and disp.lower() == "stretch":
                     matches_found += 1
+                    old_src = src
+                    old_logo_refs.append(old_src)
                     if not dry_run:
                         detail["style"]["background"]["image"]["@src"] = new_logo
                         bo_request("PUT", el_url, base_url, creds, json={"element": detail}, timeout=30).raise_for_status()
 
         if matches_found > 0:
             if dry_run:
-                return [doc_id, doc_name, "PREVIEW MATCH", f"Found {matches_found} logo(s) ready to replace"]
+                old_refs = ", ".join(sorted(set(old_logo_refs)))
+                return [doc_id, doc_name, "PREVIEW MATCH", f"Found {matches_found} logo(s); old reference(s): {old_refs}; new reference: {new_logo}"]
             bo_request("PUT", f"{base_url}/raylight/v1/documents/{doc_id}", base_url, creds, data="", timeout=45).raise_for_status()
-            return [doc_id, doc_name, "UPDATED", f"Updated {matches_found} logo(s) to {new_logo}"]
+            old_refs = ", ".join(sorted(set(old_logo_refs)))
+            return [doc_id, doc_name, "UPDATED", f"Updated {matches_found} logo(s); old reference(s): {old_refs}; new reference: {new_logo}"]
         return [doc_id, doc_name, "SKIPPED", "No matching bores:// + Stretch logo found"]
 
     except Exception as e:
@@ -235,11 +390,16 @@ def run_logo_updater(base_url, creds, folder_id, include_subfolders, new_logo, d
 # MODULE 2: FOLDER BACKUP (.WID) & RECURRING SCHEDULER (POOLED TLS)
 # ==============================================================================
 def run_folder_backup(base_url, creds, folder_id, include_subfolders, run_label="Manual"):
-    folder_info = cms_query(base_url, creds, f"SELECT SI_ID, SI_NAME FROM CI_INFOOBJECTS WHERE SI_ID = {folder_id}")
-    folder_name = sanitize_filename(folder_info[0].get("SI_NAME")) if folder_info else f"Folder_{folder_id}"
+    if folder_id in (None, "", "ALL"):
+        folder_name = "Full_Repository"
+    else:
+        folder_id = int(folder_id)
+        folder_info = cms_query(base_url, creds, f"SELECT SI_ID, SI_NAME FROM CI_INFOOBJECTS WHERE SI_ID = {folder_id}")
+        folder_name = sanitize_filename(folder_info[0].get("SI_NAME")) if folder_info else f"Folder_{folder_id}"
 
     timestamp = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    target_dir = os.path.join(BACKUP_ROOT, f"{folder_name}_{folder_id}", f"{timestamp}_{run_label}")
+    scope_label = f"{folder_name}_{folder_id}" if folder_id not in (None, "", "ALL") else "Full_Repository"
+    target_dir = os.path.join(BACKUP_ROOT, scope_label, f"{timestamp}_{run_label}")
     os.makedirs(target_dir, exist_ok=True)
 
     reports_list = get_webi_reports(base_url, creds, folder_id, include_subfolders)
@@ -257,7 +417,8 @@ def run_folder_backup(base_url, creds, folder_id, include_subfolders, run_label=
             if dl_res.status_code != 200:
                 dl_res = bo_request("GET", f"{base_url}/raylight/v1/documents/{doc_id}", base_url, creds, headers=dl_headers, timeout=120)
 
-            if dl_res.status_code == 200 and len(dl_res.content) > 0:
+            content_type = dl_res.headers.get("Content-Type", "").lower()
+            if dl_res.status_code == 200 and len(dl_res.content) > 0 and "json" not in content_type and "xml" not in content_type:
                 with open(file_path, "wb") as f:
                     f.write(dl_res.content)
                 size_kb = round(len(dl_res.content) / 1024, 1)
@@ -272,6 +433,12 @@ def run_folder_backup(base_url, creds, folder_id, include_subfolders, run_label=
             except Exception:
                 pass
 
+    # Save a per-backup manifest alongside the .wid files for easy verification.
+    manifest_path = os.path.join(target_dir, "backup_manifest.csv")
+    with open(manifest_path, "w", newline="", encoding="utf-8-sig") as mf:
+        writer = csv.writer(mf)
+        writer.writerow(["Report ID", "Report Name", "Status", "Details"])
+        writer.writerows(rows)
     return rows, target_dir
 
 
@@ -296,15 +463,41 @@ def save_schedules(schedules):
 def execute_schedule_item(sched):
     base_url = f"{sched['bo_server'].rstrip('/')}/biprws"
     creds = (sched["username"], sched["password"], sched["auth_type"])
+    started = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+    t0 = time.perf_counter()
+    rows, target_dir = [], ""
     try:
         rows, target_dir = run_folder_backup(
             base_url, creds, sched["folder_id"], sched.get("include_subfolders", True),
             run_label=sched["frequency"]
         )
         ok_count = sum(1 for r in rows if r[2] == "BACKED UP")
-        return f"Success ({ok_count}/{len(rows)} files) -> {target_dir}"
+        msg = f"Success ({ok_count}/{len(rows)} files) -> {target_dir}"
+        store_task_audit(
+            "SCHEDULED_REPORT_BACKUP", rows, started_at=started,
+            duration_seconds=round(time.perf_counter() - t0, 2),
+            bo_server=sched["bo_server"], username=sched["username"],
+            auth_type=sched["auth_type"], folder_id=sched["folder_id"],
+            include_subfolders=sched.get("include_subfolders", True),
+            execution_mode=f"SCHEDULED_{sched.get('frequency', 'Recurring').upper()}",
+            summary=msg, backup_directory=target_dir
+        )
+        return msg
     except Exception as e:
-        return f"Failed: {str(e)}"
+        msg = f"Failed: {str(e)}"
+        try:
+            store_task_audit(
+                "SCHEDULED_REPORT_BACKUP", rows, started_at=started,
+                duration_seconds=round(time.perf_counter() - t0, 2),
+                bo_server=sched.get("bo_server", ""), username=sched.get("username", ""),
+                auth_type=sched.get("auth_type", ""), folder_id=sched.get("folder_id", ""),
+                include_subfolders=sched.get("include_subfolders", True),
+                execution_mode=f"SCHEDULED_{sched.get('frequency', 'Recurring').upper()}",
+                summary=msg, overall_status="FAILED"
+            )
+        except Exception as audit_error:
+            print(f"[AUDIT CSV ERROR] {audit_error}")
+        return msg
 
 
 def scheduler_worker():
@@ -629,9 +822,10 @@ PORTAL_HTML = """<!DOCTYPE html>
     <div class="brand"><span class="brand-dot"></span> SAP BO NEXUS</div>
     <nav class="nav-pills">
         <a href="/?tab=logo" class="__NAV_LOGO__">1. Logo Updater</a>
-        <a href="/?tab=backup" class="__NAV_BACKUP__">2. Backup &amp; Scheduler</a>
-        <a href="/?tab=audit" class="__NAV_AUDIT__">3. Permission Audit</a>
-        <a href="/?tab=email" class="__NAV_EMAIL__">4. Sender Email</a>
+        <a href="/?tab=inventory" class="__NAV_INVENTORY__">2. Repository Inventory</a>
+        <a href="/?tab=backup" class="__NAV_BACKUP__">3. Bulk Backup &amp; Scheduler</a>
+        <a href="/?tab=audit" class="__NAV_AUDIT__">4. Permission Audit</a>
+        <a href="/?tab=email" class="__NAV_EMAIL__">5. Sender Email</a>
     </nav>
     <div class="telemetry">
         <span class="chip">LAN: <b>__NETWORK_URL__</b></span>
@@ -656,6 +850,24 @@ PORTAL_HTML = """<!DOCTYPE html>
 LATEST_CSV = ""
 CACHED_FOLDERS = []
 CACHED_PRINCIPALS = []
+
+
+def get_recent_audit_runs(limit=30):
+    init_audit_csv()
+    grouped = {}
+    with AUDIT_CSV_LOCK:
+        with open(AUDIT_CSV_PATH, "r", newline="", encoding="utf-8-sig") as f:
+            for row in csv.DictReader(f):
+                rid = row.get("run_id", "")
+                if not rid:
+                    continue
+                if rid not in grouped:
+                    grouped[rid] = row
+    recent = sorted(grouped.values(), key=lambda r: r.get("completed_at", ""), reverse=True)[:int(limit)]
+    return [(r.get("run_id"), r.get("completed_at"), r.get("task_type"), r.get("bo_username"),
+             r.get("folder_id"), r.get("execution_mode"), r.get("run_status"),
+             r.get("total_items"), r.get("success_items"), r.get("skipped_items"),
+             r.get("failed_items"), r.get("summary")) for r in recent]
 
 
 def get_local_ip():
@@ -761,9 +973,22 @@ class PortalHandler(BaseHTTPRequestHandler):
         if parsed.path == "/download.csv":
             self.send_response(200)
             self.send_header("Content-Type", "text/csv; charset=utf-8")
-            self.send_header("Content-Disposition", 'attachment; filename="sap_bo_audit_log.csv"')
+            self.send_header("Content-Disposition", 'attachment; filename="sap_bo_latest_results.csv"')
             self.end_headers()
             self.wfile.write(LATEST_CSV.encode("utf-8"))
+            return
+        if parsed.path == "/audit.csv":
+            init_audit_csv()
+            try:
+                with open(AUDIT_CSV_PATH, "rb") as f:
+                    payload = f.read()
+            except OSError:
+                payload = b""
+            self.send_response(200)
+            self.send_header("Content-Type", "text/csv; charset=utf-8")
+            self.send_header("Content-Disposition", 'attachment; filename="sap_bo_audit.csv"')
+            self.end_headers()
+            self.wfile.write(payload)
             return
 
         qs = urllib.parse.parse_qs(parsed.query)
@@ -803,6 +1028,13 @@ class PortalHandler(BaseHTTPRequestHandler):
         session_id, session = self.get_browser_session()
         banner_html = ""
         results_html = ""
+        audit_started_at = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+        audit_clock = time.perf_counter()
+        audit_task_type = ""
+        audit_rows = []
+        audit_folder_id = ""
+        audit_mode = "LIVE"
+        audit_summary = ""
 
         if action == "connect":
             bo_server = post.get("bo_server", [""])[0].strip().rstrip("/")
@@ -854,6 +1086,9 @@ class PortalHandler(BaseHTTPRequestHandler):
         selected_folder_id = post.get("selected_folder_id", [""])[0]
         manual_folder_id = post.get("manual_folder_id", [""])[0]
         include_subfolders = "include_subfolders" in post
+        # Folder scope is the default. Full repository is used only when the
+        # user explicitly checks the full_repository option on the form.
+        full_repository = ("full_repository" in post)
         active_folder_id = manual_folder_id.strip() or selected_folder_id.strip()
 
         new_logo = post.get("new_logo", ["boimg://new_logo.png"])[0].strip()
@@ -902,20 +1137,45 @@ class PortalHandler(BaseHTTPRequestHandler):
                     banner_html = f'<div class="banner banner-info">Found {len(CACHED_FOLDERS)} folder(s) in {elapsed}s.</div>'
 
                 elif action == "run_logo":
+                    audit_task_type = "LOGO_REPLACEMENT"
+                    audit_folder_id = active_folder_id
+                    audit_mode = "DRY_RUN" if dry_run else "LIVE"
                     if not active_folder_id:
                         raise ValueError("Select or enter a Target Folder ID first.")
                     rows = run_logo_updater(base_url, creds, active_folder_id, include_subfolders, new_logo, dry_run)
+                    audit_rows = rows
                     elapsed = round(time.perf_counter() - t0, 2)
+                    audit_summary = f"{len(rows)} WebI report(s) processed; logo target: {new_logo}"
                     mode = "DRY RUN" if dry_run else "LIVE UPDATE"
                     results_html = build_results_table(
                         ["Report ID", "Report Name", "Status", "Details"], rows,
                         f"{mode} | Folder {active_folder_id} | Completed in {elapsed}s"
                     )
 
+                elif action == "run_inventory":
+                    audit_task_type = "REPOSITORY_INVENTORY"
+                    audit_folder_id = "ALL" if full_repository else active_folder_id
+                    audit_mode = "LIVE_READ_ONLY"
+                    if not full_repository and not active_folder_id:
+                        raise ValueError("Choose Full Repository or select/enter a target Folder ID.")
+                    rows = run_repository_inventory(base_url, creds, None if full_repository else active_folder_id, include_subfolders)
+                    audit_rows = rows
+                    elapsed = round(time.perf_counter() - t0, 2)
+                    audit_summary = f"Inventory: {len(rows)} folders/documents; scope={'entire repository' if full_repository else 'folder ' + str(active_folder_id)}"
+                    results_html = build_results_table(
+                        ["Object ID", "Object Name", "Status", "Object Type / Folder Path"], rows,
+                        f"{len(rows)} repository objects inventoried | Scope: {'ENTIRE ACCESSIBLE REPOSITORY' if full_repository else 'FOLDER ' + str(active_folder_id)} | Subfolders: {'Yes' if include_subfolders else 'No'} | {elapsed}s"
+                    )
+
                 elif action == "run_backup_now":
-                    if not active_folder_id:
-                        raise ValueError("Select or enter a Target Folder ID first.")
-                    rows, saved_dir = run_folder_backup(base_url, creds, active_folder_id, include_subfolders, "Manual")
+                    audit_task_type = "REPORT_BACKUP"
+                    audit_folder_id = "ALL" if full_repository else active_folder_id
+                    audit_mode = "LIVE"
+                    if not full_repository and not active_folder_id:
+                        raise ValueError("Choose Full Repository or select/enter a target Folder ID first.")
+                    rows, saved_dir = run_folder_backup(base_url, creds, None if full_repository else active_folder_id, include_subfolders, "Manual")
+                    audit_rows = rows
+                    audit_summary = f"Backup completed to {saved_dir}"
                     elapsed = round(time.perf_counter() - t0, 2)
                     results_html = build_results_table(
                         ["Report ID", "Report Name", "Status", "Details"], rows,
@@ -951,9 +1211,14 @@ class PortalHandler(BaseHTTPRequestHandler):
                     banner_html = f'<div class="banner banner-info">Found {len(CACHED_PRINCIPALS)} user(s)/group(s) in {elapsed}s.</div>'
 
                 elif action == "run_audit":
+                    audit_task_type = "PERMISSION_AUDIT"
+                    audit_folder_id = selected_principal_id
+                    audit_mode = "LIVE_READ_ONLY"
                     if not selected_principal_id:
                         raise ValueError("Search and select a User or User Group first.")
                     rows = run_permission_audit(base_url, creds, selected_principal_id, include_inherited)
+                    audit_rows = rows
+                    audit_summary = f"Permission audit for principal {selected_principal_id}; inherited={include_inherited}"
                     elapsed = round(time.perf_counter() - t0, 2)
                     results_html = build_results_table(
                         ["Folder ID", "Full Folder Path", "Granted Via", "Access Levels"], rows,
@@ -961,6 +1226,9 @@ class PortalHandler(BaseHTTPRequestHandler):
                     )
 
                 elif action == "run_email_update":
+                    audit_task_type = "SENDER_EMAIL_UPDATE"
+                    audit_folder_id = active_folder_id
+                    audit_mode = "DRY_RUN" if dry_run else "LIVE"
                     if not active_folder_id:
                         raise ValueError("Select or enter a Target Folder ID first.")
                     if not old_sender_filter or not new_sender_email:
@@ -969,15 +1237,38 @@ class PortalHandler(BaseHTTPRequestHandler):
                         base_url, creds, active_folder_id, include_subfolders,
                         old_sender_filter, new_sender_email, dry_run
                     )
+                    audit_rows = rows
                     elapsed = round(time.perf_counter() - t0, 2)
+                    audit_summary = f"Sender filter: {old_sender_filter}; replacement sender: {new_sender_email}"
                     mode = "DRY RUN" if dry_run else "LIVE UPDATE"
                     results_html = build_results_table(
                         ["Instance ID", "Report Name", "Status", "Details"], rows,
                         f"{mode} | Recurring schedules in Folder {active_folder_id} ({elapsed}s)"
                     )
 
+            if audit_task_type:
+                store_task_audit(
+                    audit_task_type, audit_rows, started_at=audit_started_at,
+                    duration_seconds=round(time.perf_counter() - audit_clock, 2),
+                    bo_server=bo_server, username=username, auth_type=auth_type,
+                    folder_id=audit_folder_id, include_subfolders=include_subfolders,
+                    execution_mode=audit_mode, summary=audit_summary,
+                    backup_directory=locals().get("saved_dir", "")
+                )
         except Exception as e:
             err_detail = e.response.text if hasattr(e, "response") and e.response is not None else str(e)
+            if audit_task_type:
+                try:
+                    store_task_audit(
+                        audit_task_type, audit_rows, started_at=audit_started_at,
+                        duration_seconds=round(time.perf_counter() - audit_clock, 2),
+                        bo_server=bo_server, username=username, auth_type=auth_type,
+                        folder_id=audit_folder_id, include_subfolders=include_subfolders,
+                        execution_mode=audit_mode, summary=f"Execution error: {err_detail[:1000]}",
+                        overall_status="FAILED"
+                    )
+                except Exception as audit_error:
+                    print(f"[AUDIT CSV ERROR] {audit_error}")
             banner_html = f'<div class="banner banner-err"><strong>Error:</strong> {html.escape(err_detail)}</div>'
 
         self.render_page(
@@ -1049,6 +1340,18 @@ class PortalHandler(BaseHTTPRequestHandler):
             </section>
             """
 
+        elif tab == "inventory":
+            module_body = render_folder_selector(folder_search, selected_folder_id, manual_folder_id, include_subfolders) + f"""
+            <section class="panel">
+                <div class="panel-title"><span>Repository Inventory</span><span>Read-only CMS query · Folders + WebI documents</span></div>
+                <div class="toolbar">
+                    <label class="chk"><input type="checkbox" name="full_repository"> Scan the entire accessible repository (overrides the selected folder)</label>
+                    <button type="submit" name="action" value="run_inventory" class="btn btn-primary">Scan Repository</button>
+                </div>
+                <div class="toolbar"><span style="color:var(--muted);font-size:12px;">Inventory results can be exported using the Export CSV link below the results.</span></div>
+            </section>
+            """
+
         elif tab == "backup":
             schedules = load_schedules()
             sched_rows = ""
@@ -1075,6 +1378,9 @@ class PortalHandler(BaseHTTPRequestHandler):
             module_body = render_folder_selector(folder_search, selected_folder_id, manual_folder_id, include_subfolders) + f"""
             <section class="panel">
                 <div class="panel-title"><span>.WID Backup &amp; Recurring Scheduler</span><span>Target: {html.escape(BACKUP_ROOT)}</span></div>
+                <div class="toolbar">
+                    <label class="chk"><input type="checkbox" name="full_repository"> Back up all WebI reports in the accessible repository (ignore selected folder)</label>
+                </div>
                 <div class="grid-4">
                     <div>
                         <label>Frequency</label>
@@ -1121,6 +1427,12 @@ class PortalHandler(BaseHTTPRequestHandler):
                 sel = "selected" if str(p["id"]) == str(selected_principal_id) else ""
                 p_opts += f'<option value="{p["id"]}" {sel}>{html.escape(p["label"])}</option>'
 
+            history_rows = ""
+            for item in get_recent_audit_runs(30):
+                (run_id, completed_at, task_type, actor, folder_id, mode, status,
+                 total, success, skipped, failed, summary) = item
+                history_rows += f"<tr><td>{run_id}</td><td>{html.escape(str(completed_at))}</td><td>{html.escape(str(task_type))}</td><td>{html.escape(str(actor or ''))}</td><td>{html.escape(str(folder_id or ''))}</td><td>{html.escape(str(mode or ''))}</td><td>{html.escape(str(status))}</td><td>{total} / {success} / {skipped} / {failed}</td><td>{html.escape(str(summary or ''))}</td></tr>"
+
             module_body = f"""
             <section class="panel">
                 <div class="panel-title"><span>Principal Permission Audit</span><span>Direct + Nested Groups</span></div>
@@ -1142,6 +1454,17 @@ class PortalHandler(BaseHTTPRequestHandler):
                 </div>
                 <div class="toolbar">
                     <label class="chk"><input type="checkbox" name="include_inherited" {"checked" if include_inherited else ""}> Include Inherited &amp; Parent Group Rights</label>
+                </div>
+            </section>
+            """ + f"""
+            <section class="panel">
+                <div class="panel-title"><span>Task Execution Audit History</span><span>CSV audit log · latest 30 executions</span></div>
+                <div class="toolbar"><a class="btn btn-ghost" href="/audit.csv">Download Full Audit CSV</a></div>
+                <div style="overflow-x:auto;">
+                    <table>
+                        <thead><tr><th>Run ID</th><th>Completed</th><th>Task</th><th>BO User</th><th>Folder / Principal</th><th>Mode</th><th>Status</th><th>Total / Success / Skipped / Failed</th><th>Summary</th></tr></thead>
+                        <tbody>{history_rows or '<tr><td colspan="9">No task executions recorded yet.</td></tr>'}</tbody>
+                    </table>
                 </div>
             </section>
             """
@@ -1172,6 +1495,7 @@ class PortalHandler(BaseHTTPRequestHandler):
         local_ip = get_local_ip()
         rendered = render_template(PORTAL_HTML, {
             "__NAV_LOGO__": "active" if tab == "logo" else "",
+            "__NAV_INVENTORY__": "active" if tab == "inventory" else "",
             "__NAV_BACKUP__": "active" if tab == "backup" else "",
             "__NAV_AUDIT__": "active" if tab == "audit" else "",
             "__NAV_EMAIL__": "active" if tab == "email" else "",
@@ -1192,6 +1516,7 @@ class PortalHandler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     os.makedirs(BACKUP_ROOT, exist_ok=True)
+    init_audit_csv()
     t = threading.Thread(target=scheduler_worker, daemon=True)
     t.start()
 
